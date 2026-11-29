@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>FrostPeakRelayer</AssemblyName>
+    <RootNamespace>FrostPeak.Relayer</RootNamespace>
+    <Version>26.1201</Version>
+    <AssemblyVersion>26.1201.0.0</AssemblyVersion>
+    <FileVersion>26.1201</FileVersion>
+    <InformationalVersion>v26.1201</InformationalVersion>
+    <Product>FrostPeak Relayer</Product>
+    <Copyright>FrostPeak Studio</Copyright>
+    <ApplicationIcon>..\icon\relayer.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>true</SelfContained>
+    <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <PublishTrimmed>false</PublishTrimmed>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.15" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="..\icon\relayer.ico" LogicalName="FrostPeak.Relayer.relayer.ico" />
+    <EmbeddedResource Include="..\icon\relayer-err.ico" LogicalName="FrostPeak.Relayer.relayer-err.ico" />
+    <EmbeddedResource Include="..\icon\studio-logo.png" LogicalName="FrostPeak.Relayer.studio-logo.png" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,8 @@
+﻿.vs/
+**/bin/
+**/obj/
+*.user
+*.suo
+config.json
+storage/
+*.sqlite3
