@@ -1,4 +1,4 @@
-﻿.vs/
+.vs/
 **/bin/
 **/obj/
 *.user
@@ -6,3 +6,7 @@
 config.json
 storage/
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+publish/
+.tools/
