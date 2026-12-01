@@ -1,17 +1,48 @@
+#if !RELAYER_CORE
 using FrostPeak.Relayer.Desktop;
 using FrostPeak.Relayer.Configuration;
 using FrostPeak.Relayer.Localization;
+#endif
+using FrostPeak.Relayer.Runtime;
 
 namespace FrostPeak.Relayer;
 
 internal static class Program
 {
-    private const string InstanceMutexName = @"Local\FrostPeak.Relayer.SingleInstance";
-
+#if !RELAYER_CORE
     [STAThread]
-    private static void Main()
+#endif
+    private static int Main(string[] args)
     {
-        using var instanceMutex = new Mutex(initiallyOwned: false, InstanceMutexName);
+        if (CliCommandRunner.TryRun(args, out var exitCode))
+            return exitCode;
+
+        if (RelaunchCoordinator.IsRelaunchArguments(args, out var parentPid, out var readyEventName, out var ackEventName))
+        {
+            if (!RelaunchCoordinator.WaitAndRelaunchParent(parentPid, readyEventName, ackEventName))
+            {
+#if RELAYER_CORE
+                Console.Error.WriteLine("Unable to start Relayer. Please run it manually.");
+#else
+                var language = RelayerApplicationContext.ResolveDesktopLanguage(
+                    RelayerApplicationContext.ReadSavedDesktopLanguage());
+                DesktopText.CurrentLanguage = language;
+                ApplicationConfiguration.Initialize();
+                DesktopDialogs.Notice(DesktopText.Get("startAfterRestartFailed", language),
+                    DesktopText.Get("title", language), language, MessageBoxIcon.Error);
+#endif
+                return 1;
+            }
+            return 0;
+        }
+
+#if RELAYER_CORE
+        if (CoreHostRunner.IsDaemonArguments(args, out var bootPipeName))
+            return CoreHostRunner.RunDaemon(bootPipeName);
+
+        return CoreHostRunner.LaunchDetachedDaemon();
+#else
+        using var instanceMutex = new Mutex(initiallyOwned: false, ControlIpc.InstanceMutexName);
         var ownsMutex = false;
         try
         {
@@ -34,7 +65,7 @@ internal static class Program
                 DesktopDialogs.Notice(DesktopText.Get("alreadyRunning", language),
                     DesktopText.Get("title", language), language, MessageBoxIcon.Information,
                     DesktopText.Get("alreadyRunningAcknowledge", language));
-                return;
+                return 0;
             }
 
             ApplicationConfiguration.Initialize();
@@ -45,10 +76,12 @@ internal static class Program
             catch (ConfigurationRepairDeclinedException)
             {
             }
+            return 0;
         }
         finally
         {
             if (ownsMutex) instanceMutex.ReleaseMutex();
         }
+#endif
     }
 }

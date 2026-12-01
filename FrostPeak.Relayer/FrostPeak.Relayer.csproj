@@ -1,24 +1,31 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <OutputType>WinExe</OutputType>
+    <OutputType Condition="'$(RelayerCore)' != 'true'">WinExe</OutputType>
+    <OutputType Condition="'$(RelayerCore)' == 'true'">Exe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
-    <UseWindowsForms>true</UseWindowsForms>
+    <UseWindowsForms Condition="'$(RelayerCore)' != 'true'">true</UseWindowsForms>
+    <UseWindowsForms Condition="'$(RelayerCore)' == 'true'">false</UseWindowsForms>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <AssemblyName>FrostPeakRelayer</AssemblyName>
+    <AssemblyName Condition="'$(RelayerCore)' != 'true'">FrostPeakRelayer</AssemblyName>
+    <AssemblyName Condition="'$(RelayerCore)' == 'true'">FrostPeakRelayer-Core</AssemblyName>
     <RootNamespace>FrostPeak.Relayer</RootNamespace>
-    <Version>26.1201</Version>
-    <AssemblyVersion>26.1201.0.0</AssemblyVersion>
-    <FileVersion>26.1201</FileVersion>
-    <InformationalVersion>v26.1201</InformationalVersion>
+    <DefineConstants Condition="'$(RelayerCore)' == 'true'">$(DefineConstants);RELAYER_CORE</DefineConstants>
+    <Version>26.1202</Version>
+    <AssemblyVersion>26.1202.0.0</AssemblyVersion>
+    <FileVersion>26.1202</FileVersion>
+    <InformationalVersion>v26.1202</InformationalVersion>
     <Product>FrostPeak Relayer</Product>
+    <AssemblyTitle>FrostPeak Relayer</AssemblyTitle>
+    <Company>FrostPeak Studio</Company>
     <Copyright>FrostPeak Studio</Copyright>
-    <ApplicationIcon>..\icon\relayer.ico</ApplicationIcon>
-    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon Condition="'$(RelayerCore)' != 'true'">..\icon\relayer.ico</ApplicationIcon>
+    <ApplicationManifest Condition="'$(RelayerCore)' != 'true'">app.manifest</ApplicationManifest>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>true</SelfContained>
-    <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
+    <RuntimeIdentifiers Condition="'$(RelayerCore)' != 'true'">win-x64;win-arm64</RuntimeIdentifiers>
+    <RuntimeIdentifiers Condition="'$(RelayerCore)' == 'true'">win-x64</RuntimeIdentifiers>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <PublishTrimmed>false</PublishTrimmed>
@@ -31,9 +38,12 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.15" />
   </ItemGroup>
+  <ItemGroup Condition="'$(RelayerCore)' == 'true'">
+    <Compile Remove="DesktopApplication.cs" />
+  </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="..\icon\relayer.ico" LogicalName="FrostPeak.Relayer.relayer.ico" />
-    <EmbeddedResource Include="..\icon\relayer-err.ico" LogicalName="FrostPeak.Relayer.relayer-err.ico" />
-    <EmbeddedResource Include="..\icon\studio-logo.png" LogicalName="FrostPeak.Relayer.studio-logo.png" />
+    <EmbeddedResource Include="..\icon\relayer-err.ico" LogicalName="FrostPeak.Relayer.relayer-err.ico" Condition="'$(RelayerCore)' != 'true'" />
+    <EmbeddedResource Include="..\icon\studio-logo.png" LogicalName="FrostPeak.Relayer.studio-logo.png" Condition="'$(RelayerCore)' != 'true'" />
   </ItemGroup>
 </Project>

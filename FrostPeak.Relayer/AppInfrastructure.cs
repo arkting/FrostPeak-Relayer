@@ -1,4 +1,8 @@
+using System.Buffers.Binary;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Text.Json;
+using Microsoft.Win32;
 using System.Text.Json.Serialization;
 using System.Text.Json.Nodes;
 using System.Text;
@@ -17,6 +21,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Data.Sqlite;
 
 namespace FrostPeak.Relayer.Configuration
@@ -178,10 +183,6 @@ namespace FrostPeak.Relayer.Configuration
         };
         private static readonly string[][] MutuallyExclusiveBooleanGroups = Array.Empty<string[]>();
 
-        [JsonConverter(typeof(StringBooleanConverter))]
-        [JsonPropertyOrder(0)]
-        public bool StartWithWindows { get; set; }
-
         [JsonPropertyOrder(1)]
         public string WebDisplayName
         {
@@ -197,6 +198,10 @@ namespace FrostPeak.Relayer.Configuration
 
         [JsonPropertyOrder(4)]
         public string CustomDownloadAddress { get; set; } = string.Empty;
+
+        [JsonIgnore]
+        public string EffectiveCustomDownloadAddress =>
+            string.IsNullOrWhiteSpace(CustomDownloadAddress) ? string.Empty : CustomDownloadAddress.Trim();
 
         public const int DefaultPort = 48000;
         private string _listenIp = string.Empty;
@@ -260,10 +265,10 @@ namespace FrostPeak.Relayer.Configuration
 
         [JsonConverter(typeof(EmptyStringNullableIntConverter))]
         [JsonPropertyOrder(16)]
-        public int? MaxConcurrentUploads { get; set; } = MaxConcurrentUploadsDefault;
+        public int? MaxConcurrentUploads { get; set; }
         [JsonIgnore]
-        public int EffectiveMaxConcurrentUploads => MaxConcurrentUploads is null or 0
-            ? MaxConcurrentUploadsLimit : Math.Clamp(MaxConcurrentUploads.Value, 1, MaxConcurrentUploadsLimit);
+        public int EffectiveMaxConcurrentUploads => MaxConcurrentUploads is null
+            ? MaxConcurrentUploadsDefault : Math.Clamp(MaxConcurrentUploads.Value, 1, MaxConcurrentUploadsLimit);
 
         [JsonConverter(typeof(EmptyStringNullableIntConverter))]
         [JsonPropertyOrder(17)]
@@ -297,8 +302,7 @@ namespace FrostPeak.Relayer.Configuration
 
         public static string FilePath => Path.Combine(AppContext.BaseDirectory, "config.json");
 
-        public static (AppSettings Settings, string Fingerprint) LoadOrCreate(
-            bool defaultStartWithWindows, Func<bool> confirmRepair)
+        public static (AppSettings Settings, string Fingerprint) LoadOrCreate(Func<bool> confirmRepair)
         {
             byte[]? originalBytes = null;
             AppSettings settings;
@@ -308,7 +312,7 @@ namespace FrostPeak.Relayer.Configuration
                 if (File.Exists(FilePath))
                 {
                     originalBytes = File.ReadAllBytes(FilePath);
-                    var defaults = new AppSettings { StartWithWindows = defaultStartWithWindows };
+                    var defaults = new AppSettings();
                     var normalized = JsonSerializer.SerializeToNode(defaults, JsonOptions) as JsonObject
                         ?? new JsonObject();
                     if (JsonNode.Parse(originalBytes) is JsonObject supplied)
@@ -335,11 +339,9 @@ namespace FrostPeak.Relayer.Configuration
                                 continue;
                             }
                             if (name == nameof(MaxConcurrentUploads)
-                                && !IsOptionalInteger(value, 0, MaxConcurrentUploadsLimit))
+                                && !IsOptionalInteger(value, 1, MaxConcurrentUploadsLimit))
                             {
                                 needsRepair = true;
-                                normalized[name] = JsonValue.Create(
-                                    MaxConcurrentUploadsDefault.ToString(CultureInfo.InvariantCulture));
                                 continue;
                             }
                             if (name is nameof(MaxUploadSpeedMbps) or nameof(MaxDownloadSpeedMbps) or nameof(MaxConcurrentDownloads)
@@ -353,7 +355,7 @@ namespace FrostPeak.Relayer.Configuration
                                 needsRepair = true;
                                 continue;
                             }
-                            if (name is nameof(StartWithWindows) or nameof(UseDeduplication) or nameof(AllowVisitorCustomLifetime)
+                            if (name is nameof(UseDeduplication) or nameof(AllowVisitorCustomLifetime)
                                 or nameof(AllowVisitorCustomDownloadCount) or nameof(EnableChunkedUpload)
                                 or nameof(EnableCustomCss) or nameof(EnableCustomScript)
                                 && (value is not JsonValue boolNode || !TryGetBooleanString(boolNode, out _)))
@@ -426,12 +428,12 @@ namespace FrostPeak.Relayer.Configuration
                 }
                 else
                 {
-                    settings = new AppSettings { StartWithWindows = defaultStartWithWindows };
+                    settings = new AppSettings();
                 }
             }
             catch
             {
-                settings = new AppSettings { StartWithWindows = defaultStartWithWindows };
+                settings = new AppSettings();
                 needsRepair = true;
             }
 
@@ -547,34 +549,19 @@ namespace FrostPeak.Relayer.Configuration
     internal static class AppIconAssets
     {
         private const string ResourceName = "FrostPeak.Relayer.relayer.ico";
-        private const string ErrorResourceName = "FrostPeak.Relayer.relayer-err.ico";
-        private const string AboutLogoResourceName = "FrostPeak.Relayer.studio-logo.png";
         private const int MaximumClientIconBytes = 8 * 1024 * 1024;
-        private static readonly byte[] DefaultIconBytes = LoadDefaultIcon();
-        private static readonly byte[] ErrorIconBytes = LoadIcon(ErrorResourceName);
+        private const int MaximumIconDimension = 4096;
+        private static readonly byte[] DefaultIconBytes = LoadResourceBytes(ResourceName);
 
         public static byte[] GetDefaultIconBytes() => DefaultIconBytes;
 
-        public static Icon CreateDefaultIcon()
+        internal static byte[] LoadResourceBytes(string resourceName)
         {
-            return CreateIcon(DefaultIconBytes);
-        }
-
-        public static Icon CreateErrorIcon() => CreateIcon(ErrorIconBytes);
-
-        public static Image CreateAboutLogo()
-        {
-            using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(AboutLogoResourceName)
-                ?? throw new InvalidOperationException($"The embedded image resource '{AboutLogoResourceName}' is missing.");
-            using var image = Image.FromStream(stream, useEmbeddedColorManagement: false, validateImageData: true);
-            return new Bitmap(image);
-        }
-
-        private static Icon CreateIcon(byte[] iconBytes)
-        {
-            using var stream = new MemoryStream(iconBytes, writable: false);
-            using var icon = new Icon(stream);
-            return (Icon)icon.Clone();
+            using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(resourceName)
+                ?? throw new InvalidOperationException($"The embedded icon resource '{resourceName}' is missing.");
+            using var buffer = new MemoryStream();
+            stream.CopyTo(buffer);
+            return buffer.ToArray();
         }
 
         public static (byte[] Bytes, string MimeType) ResolveWebIcon(AppSettings settings)
@@ -594,21 +581,18 @@ namespace FrostPeak.Relayer.Configuration
             try
             {
                 bytes = Convert.FromBase64String(data);
-                if (bytes.Length is 0 or > MaximumClientIconBytes) return false;
-                using var stream = new MemoryStream(bytes, writable: false);
+                if (bytes.Length is 0 or > MaximumClientIconBytes)
+                {
+                    bytes = Array.Empty<byte>();
+                    return false;
+                }
                 if (string.Equals(mimeType, "image/png", StringComparison.Ordinal))
                 {
-                    ReadOnlySpan<byte> signature = [137, 80, 78, 71, 13, 10, 26, 10];
-                    if (!bytes.AsSpan().StartsWith(signature)) return false;
-                    using var image = Image.FromStream(stream, useEmbeddedColorManagement: false, validateImageData: true);
-                    return image.Width is > 0 and <= 4096 && image.Height is > 0 and <= 4096;
+                    if (IsValidPng(bytes)) return true;
                 }
-                if (string.Equals(mimeType, "image/x-icon", StringComparison.Ordinal))
+                else if (string.Equals(mimeType, "image/x-icon", StringComparison.Ordinal))
                 {
-                    if (bytes.Length < 6 || bytes[0] != 0 || bytes[1] != 0 || bytes[2] != 1 || bytes[3] != 0)
-                        return false;
-                    using var icon = new Icon(stream);
-                    return icon.Width is > 0 and <= 4096 && icon.Height is > 0 and <= 4096;
+                    if (IsValidIco(bytes)) return true;
                 }
             }
             catch
@@ -620,20 +604,83 @@ namespace FrostPeak.Relayer.Configuration
             return false;
         }
 
-        private static byte[] LoadDefaultIcon()
-            => LoadIcon(ResourceName);
-
-        private static byte[] LoadIcon(string resourceName)
+        private static bool IsValidPng(ReadOnlySpan<byte> bytes)
         {
-            using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(resourceName)
-                ?? throw new InvalidOperationException($"The embedded icon resource '{resourceName}' is missing.");
-            using var buffer = new MemoryStream();
-            stream.CopyTo(buffer);
-            return buffer.ToArray();
+            ReadOnlySpan<byte> signature = [137, 80, 78, 71, 13, 10, 26, 10];
+            if (bytes.Length < 33 || !bytes.StartsWith(signature)) return false;
+
+            var headerLength = BinaryPrimitives.ReadUInt32BigEndian(bytes.Slice(8, 4));
+            if (headerLength != 13 || !bytes.Slice(12, 4).SequenceEqual("IHDR"u8)) return false;
+
+            var width = BinaryPrimitives.ReadUInt32BigEndian(bytes.Slice(16, 4));
+            var height = BinaryPrimitives.ReadUInt32BigEndian(bytes.Slice(20, 4));
+            if (width is 0 or > MaximumIconDimension || height is 0 or > MaximumIconDimension) return false;
+
+            var offset = 33;
+            var hasDataChunk = false;
+            while (offset <= bytes.Length - 12)
+            {
+                var length = BinaryPrimitives.ReadUInt32BigEndian(bytes.Slice(offset, 4));
+                var type = bytes.Slice(offset + 4, 4);
+                var nextOffset = (ulong)offset + 12UL + length;
+                if (nextOffset > (ulong)bytes.Length) return false;
+                if (type.SequenceEqual("IDAT"u8)) hasDataChunk = true;
+                if (type.SequenceEqual("IEND"u8)) return hasDataChunk && length == 0;
+                offset = (int)nextOffset;
+            }
+            return false;
+        }
+
+        private static bool IsValidIco(ReadOnlySpan<byte> bytes)
+        {
+            if (bytes.Length < 22) return false;
+            var reserved = BinaryPrimitives.ReadUInt16LittleEndian(bytes.Slice(0, 2));
+            var iconType = BinaryPrimitives.ReadUInt16LittleEndian(bytes.Slice(2, 2));
+            var count = BinaryPrimitives.ReadUInt16LittleEndian(bytes.Slice(4, 2));
+            if (reserved != 0 || iconType != 1 || count == 0) return false;
+
+            var directoryEnd = 6 + count * 16;
+            if (bytes.Length < directoryEnd) return false;
+
+            for (var index = 0; index < count; index++)
+            {
+                var entry = bytes.Slice(6 + index * 16, 16);
+                var bytesInRes = BinaryPrimitives.ReadUInt32LittleEndian(entry.Slice(8, 4));
+                var imageOffset = BinaryPrimitives.ReadUInt32LittleEndian(entry.Slice(12, 4));
+                if (bytesInRes == 0 || imageOffset < (uint)directoryEnd
+                    || (ulong)imageOffset + bytesInRes > (ulong)bytes.Length)
+                {
+                    return false;
+                }
+
+                var payload = bytes.Slice((int)imageOffset, (int)bytesInRes);
+                ReadOnlySpan<byte> pngSignature = [137, 80, 78, 71, 13, 10, 26, 10];
+                if (payload.StartsWith(pngSignature))
+                {
+                    if (!IsValidPng(payload)) return false;
+                    continue;
+                }
+
+                if (payload.Length < 12) return false;
+                var dibSize = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(0, 4));
+                if (dibSize < 12 || dibSize > (uint)payload.Length) return false;
+                if (dibSize >= 40 && payload.Length >= 16)
+                {
+                    var dibWidth = BinaryPrimitives.ReadInt32LittleEndian(payload.Slice(4, 4));
+                    var dibHeight = BinaryPrimitives.ReadInt32LittleEndian(payload.Slice(8, 4));
+                    if (dibWidth is <= 0 or > MaximumIconDimension || dibHeight == 0
+                        || Math.Abs((long)dibHeight) > MaximumIconDimension * 2L)
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
         }
     }
 }
 
+#if !RELAYER_CORE
 namespace FrostPeak.Relayer.Localization
 {
     internal static class DesktopText
@@ -662,7 +709,7 @@ namespace FrostPeak.Relayer.Localization
                     ["discardTitle"] = "放弃操作", ["discardBody"] = "如果不保存，你的修改将不会生效。",
                     ["discardChanges"] = "放弃修改", ["returnToSettings"] = "返回",
                     ["customDownloadAddress"] = "自定义下载地址",
-                    ["customDownloadAddressHelp"] = "无论访客使用什么地址访问，下载链接始终显示为自定义的地址。\r\n不需要输入http://或https://，可以填入反代地址及路径。",
+                    ["customDownloadAddressHelp"] = "无论访客使用什么地址访问，下载链接始终显示为自定义的地址。\r\n可以填入反代地址及路径。",
                     ["customDownloadAddressHint"] = "结尾不要有“/”，留空则使用当前访问地址",
                     ["listenIp"] = "监听 IP", ["port"] = "监听端口", ["portHint"] = "默认48000，允许1~65535",
                     ["invalidListenIp"] = "监听 IP 格式无效。请输入 IPv4 或 IPv6 地址，或留空使用 0.0.0.0。",
@@ -678,6 +725,8 @@ namespace FrostPeak.Relayer.Localization
                     ["repairYes"] = "确定", ["repairNo"] = "退出",
                     ["alreadyRunning"] = "Relayer已在运行",
                     ["alreadyRunningAcknowledge"] = "我知道了",
+                    ["restartFailed"] = "无法发起重启，请手动退出重新运行。",
+                    ["startAfterRestartFailed"] = "无法启动Relayer，请手动运行。",
                     ["simplifiedChinese"] = "简体中文",
                     ["english"] = "English",
                     ["russian"] = "Русский",
@@ -689,7 +738,7 @@ namespace FrostPeak.Relayer.Localization
                     ["maxUploadSpeedHint"] = "\u7559\u7a7a\u62160\u5219\u4e0d\u9650\u901f\uff0c\u4f7f\u7528Mbps",
                     ["enableChunkedUpload"] = "\u542f\u7528\u5206\u7247\u4e0a\u4f20",
                     ["maxConcurrentUploads"] = "\u5355\u6b21\u4f1a\u8bdd\u5141\u8bb8\u7684\u6700\u5927\u5e76\u53d1\u4e0a\u4f20",
-                    ["maxConcurrentUploadsHint"] = "\u7559\u7a7a\u62160\u5219\u4f7f\u7528\u6700\u5927\u503c\uff0c\u6700\u5927\u503c\u4e3a10",
+                    ["maxConcurrentUploadsHint"] = "2\uff08\u4e0d\u8d85\u8fc710\uff09",
                     ["maxDownloadSpeed"] = "\u9650\u5236\u5355\u4e2a\u4e0b\u8f7d\u7684\u6700\u5927\u901f\u5ea6",
                     ["maxDownloadSpeedHint"] = "留空或0则不限速，使用Mbps",
                     ["maxConcurrentDownloads"] = "限制单个链接同时下载数量",
@@ -728,7 +777,7 @@ namespace FrostPeak.Relayer.Localization
                     ["discardTitle"] = "Discard changes", ["discardBody"] = "Your changes will not take effect if you do not save.",
                     ["discardChanges"] = "Discard changes", ["returnToSettings"] = "Return",
                     ["customDownloadAddress"] = "Custom download address",
-                    ["customDownloadAddressHelp"] = "Download links always use this custom address, no matter how visitors access the page.\r\nYou do not need to enter http:// or https://. A reverse proxy address and path can be entered.",
+                    ["customDownloadAddressHelp"] = "Download links always use this custom address, no matter how visitors access the page.\r\nA reverse proxy address and path can be entered.",
                     ["customDownloadAddressHint"] = "Do not end with '/'. Leave blank to use the current address.",
                     ["listenIp"] = "Listen IP", ["port"] = "Listen port", ["portHint"] = "Default 48000, range 1–65535",
                     ["invalidListenIp"] = "Invalid listen IP. Enter an IPv4 or IPv6 address, or leave it blank to use 0.0.0.0.",
@@ -744,6 +793,8 @@ namespace FrostPeak.Relayer.Localization
                     ["repairYes"] = "Yes", ["repairNo"] = "Exit",
                     ["alreadyRunning"] = "Relayer is already running.",
                     ["alreadyRunningAcknowledge"] = "Got it",
+                    ["restartFailed"] = "Unable to initiate a restart. Please exit and start Relayer manually.",
+                    ["startAfterRestartFailed"] = "Unable to start Relayer. Please run it manually.",
                     ["simplifiedChinese"] = "简体中文", ["english"] = "English",
                     ["russian"] = "Русский", ["traditionalChinese"] = "繁體中文",
                     ["useDeduplication"] = "Use deduplication",
@@ -753,7 +804,7 @@ namespace FrostPeak.Relayer.Localization
                     ["maxUploadSpeedHint"] = "Blank or 0 means unlimited, in Mbps",
                     ["enableChunkedUpload"] = "Enable chunked uploads",
                     ["maxConcurrentUploads"] = "Maximum concurrent uploads per session",
-                    ["maxConcurrentUploadsHint"] = "Leave blank or enter 0 to use the maximum value, which is 10",
+                    ["maxConcurrentUploadsHint"] = "2 (up to 10)",
                     ["maxDownloadSpeed"] = "Limit maximum speed per download",
                     ["maxDownloadSpeedHint"] = "Blank or 0 means unlimited, in Mbps",
                     ["maxConcurrentDownloads"] = "Limit simultaneous downloads per link",
@@ -792,7 +843,7 @@ namespace FrostPeak.Relayer.Localization
                     ["discardTitle"] = "Отменить изменения", ["discardBody"] = "Без сохранения изменения не вступят в силу.",
                     ["discardChanges"] = "Отменить изменения", ["returnToSettings"] = "Вернуться",
                     ["customDownloadAddress"] = "Пользовательский адрес загрузки",
-                    ["customDownloadAddressHelp"] = "Ссылки на загрузку всегда используют этот адрес, независимо от того, как посетитель открыл страницу.\r\nВводить http:// или https:// не нужно. Можно указать адрес и путь обратного прокси.",
+                    ["customDownloadAddressHelp"] = "Ссылки на загрузку всегда используют этот адрес, независимо от того, как посетитель открыл страницу.\r\nМожно указать адрес и путь обратного прокси.",
                     ["customDownloadAddressHint"] = "Не добавляйте '/' в конце. Оставьте пустым, чтобы использовать текущий адрес.",
                     ["listenIp"] = "IP для прослушивания", ["port"] = "Порт для прослушивания", ["portHint"] = "По умолчанию 48000, диапазон 1–65535",
                     ["invalidListenIp"] = "Неверный IP-адрес прослушивания. Укажите IPv4 или IPv6 либо оставьте поле пустым для 0.0.0.0.",
@@ -808,6 +859,8 @@ namespace FrostPeak.Relayer.Localization
                     ["repairYes"] = "Да", ["repairNo"] = "Выход",
                     ["alreadyRunning"] = "Relayer уже запущен.",
                     ["alreadyRunningAcknowledge"] = "Понятно",
+                    ["restartFailed"] = "Не удалось выполнить перезапуск. Закройте программу и запустите её вручную.",
+                    ["startAfterRestartFailed"] = "Не удалось запустить Relayer. Запустите программу вручную.",
                     ["simplifiedChinese"] = "简体中文", ["english"] = "English",
                     ["russian"] = "Русский", ["traditionalChinese"] = "繁體中文",
                     ["useDeduplication"] = "Использовать дедупликацию",
@@ -817,7 +870,7 @@ namespace FrostPeak.Relayer.Localization
                     ["maxUploadSpeedHint"] = "\u041f\u0443\u0441\u0442\u043e \u0438\u043b\u0438 0 \u2014 \u0431\u0435\u0437 \u043e\u0433\u0440\u0430\u043d\u0438\u0447\u0435\u043d\u0438\u0439, \u0432 Mbps",
                     ["enableChunkedUpload"] = "\u0412\u043a\u043b\u044e\u0447\u0438\u0442\u044c \u0437\u0430\u0433\u0440\u0443\u0437\u043a\u0443 \u0447\u0430\u0441\u0442\u044f\u043c\u0438",
                     ["maxConcurrentUploads"] = "\u041c\u0430\u043a\u0441\u0438\u043c\u0443\u043c \u043e\u0434\u043d\u043e\u0432\u0440\u0435\u043c\u0435\u043d\u043d\u044b\u0445 \u0437\u0430\u0433\u0440\u0443\u0437\u043e\u043a \u0432 \u0441\u0435\u0430\u043d\u0441\u0435",
-                    ["maxConcurrentUploadsHint"] = "\u041e\u0441\u0442\u0430\u0432\u044c\u0442\u0435 \u043f\u0443\u0441\u0442\u044b\u043c \u0438\u043b\u0438 \u0432\u0432\u0435\u0434\u0438\u0442\u0435 0, \u0447\u0442\u043e\u0431\u044b \u0438\u0441\u043f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442\u044c \u043c\u0430\u043a\u0441\u0438\u043c\u0443\u043c, \u043c\u0430\u043a\u0441\u0438\u043c\u0443\u043c 10",
+                    ["maxConcurrentUploadsHint"] = "2 (\u043d\u0435 \u0431\u043e\u043b\u0435\u0435 10)",
                     ["maxDownloadSpeed"] = "\u041e\u0433\u0440\u0430\u043d\u0438\u0447\u0438\u0442\u044c \u043c\u0430\u043a\u0441\u0438\u043c\u0430\u043b\u044c\u043d\u0443\u044e \u0441\u043a\u043e\u0440\u043e\u0441\u0442\u044c \u043e\u0434\u043d\u043e\u0439 \u0437\u0430\u0433\u0440\u0443\u0437\u043a\u0438",
                     ["maxDownloadSpeedHint"] = "Пусто или 0 — без ограничений, в Mbps",
                     ["maxConcurrentDownloads"] = "Ограничить число загрузок по одной ссылке",
@@ -856,7 +909,7 @@ namespace FrostPeak.Relayer.Localization
                     ["discardTitle"] = "放棄變更", ["discardBody"] = "若不儲存，變更將不會生效。",
                     ["discardChanges"] = "放棄變更", ["returnToSettings"] = "返回",
                     ["customDownloadAddress"] = "自訂下載地址",
-                    ["customDownloadAddressHelp"] = "無論訪客使用什麼地址訪問，下載連結都會使用自訂地址。\r\n不需要輸入 http:// 或 https://，可以填入反向代理地址及路徑。",
+                    ["customDownloadAddressHelp"] = "無論訪客使用什麼地址訪問，下載連結都會使用自訂地址。\r\n可以填入反向代理地址及路徑。",
                     ["customDownloadAddressHint"] = "結尾不要有「/」，留空則使用目前訪問地址",
                     ["listenIp"] = "監聽 IP", ["port"] = "監聽連接埠", ["portHint"] = "預設48000，允許1~65535",
                     ["invalidListenIp"] = "監聽 IP 格式無效。請輸入 IPv4 或 IPv6 位址，或留空使用 0.0.0.0。",
@@ -872,6 +925,8 @@ namespace FrostPeak.Relayer.Localization
                     ["repairYes"] = "確定", ["repairNo"] = "結束",
                     ["alreadyRunning"] = "Relayer已在執行",
                     ["alreadyRunningAcknowledge"] = "我知道了",
+                    ["restartFailed"] = "無法發起重新啟動，請手動結束並重新執行。",
+                    ["startAfterRestartFailed"] = "無法啟動 Relayer，請手動執行。",
                     ["simplifiedChinese"] = "简体中文", ["english"] = "English",
                     ["russian"] = "Русский", ["traditionalChinese"] = "繁體中文",
                     ["useDeduplication"] = "使用去重",
@@ -881,7 +936,7 @@ namespace FrostPeak.Relayer.Localization
                     ["maxUploadSpeedHint"] = "\u7559\u7a7a\u62160\u5247\u4e0d\u9650\u901f\uff0c\u4f7f\u7528Mbps",
                     ["enableChunkedUpload"] = "\u555f\u7528\u5206\u7247\u4e0a\u50b3",
                     ["maxConcurrentUploads"] = "\u55ae\u6b21\u5de5\u4f5c\u968e\u6bb5\u5141\u8a31\u7684\u6700\u5927\u4e26\u884c\u4e0a\u50b3",
-                    ["maxConcurrentUploadsHint"] = "\u7559\u7a7a\u6216\u8f38\u5165 0 \u5247\u4f7f\u7528\u6700\u5927\u503c\uff0c\u6700\u5927\u503c\u70ba 10",
+                    ["maxConcurrentUploadsHint"] = "2\uff08\u4e0d\u8d85\u904e10\uff09",
                     ["maxDownloadSpeed"] = "\u9650\u5236\u55ae\u4e00\u4e0b\u8f09\u7684\u6700\u5927\u901f\u5ea6",
                     ["maxDownloadSpeedHint"] = "留空或 0 則不限速，單位 Mbps",
                     ["maxConcurrentDownloads"] = "限制單一連結同時下載數量",
@@ -922,6 +977,7 @@ namespace FrostPeak.Relayer.Localization
     }
 
 }
+#endif
 
 namespace FrostPeak.Relayer.Web
 {
@@ -956,24 +1012,25 @@ namespace FrostPeak.Relayer.Web
         public long FileSize { get; set; }
         public int LifetimeHours { get; set; }
         public int? DownloadCount { get; set; }
-        public int ChunkSize { get; set; }
+        public long ChunkSize { get; set; }
     }
 
     internal sealed class UploadSession(string id, string token, string filePath, string fileName,
-        long fileSize, int chunkSize, int lifetimeHours, int? maxDownloadCount, int chunkCount)
+        long fileSize, long chunkSize, int lifetimeHours, int? maxDownloadCount, int chunkCount)
     {
         public string Id { get; } = id;
         public string Token { get; } = token;
         public string FilePath { get; } = filePath;
         public string FileName { get; } = fileName;
         public long FileSize { get; } = fileSize;
-        public int ChunkSize { get; } = chunkSize;
+        public long ChunkSize { get; } = chunkSize;
         public int LifetimeHours { get; } = lifetimeHours;
         public int? MaxDownloadCount { get; } = maxDownloadCount;
         public int ChunkCount { get; } = chunkCount;
         public HashSet<int> AcceptedChunks { get; } = new();
         public object SyncRoot { get; } = new();
-        public ConcurrentDictionary<int, SemaphoreSlim> ChunkGates { get; } = new();
+        private readonly Dictionary<int, (SemaphoreSlim Gate, int Refs)> _chunkGates = new();
+        private bool _throttleDisposed;
         public SemaphoreSlim CompletionGate { get; } = new(1, 1);
         public SemaphoreSlim ThrottleGate { get; } = new(1, 1);
         public Stopwatch ThrottleClock { get; } = Stopwatch.StartNew();
@@ -988,6 +1045,47 @@ namespace FrostPeak.Relayer.Web
         }
         public bool Finalizing { get; set; }
         public ShareFile? Result { get; set; }
+
+        public SemaphoreSlim AcquireChunkGate(int index)
+        {
+            lock (SyncRoot)
+            {
+                if (!_chunkGates.TryGetValue(index, out var entry))
+                    entry = (new SemaphoreSlim(1, 1), 0);
+                entry.Refs++;
+                _chunkGates[index] = entry;
+                return entry.Gate;
+            }
+        }
+
+        public void ReleaseChunkGate(int index, SemaphoreSlim gate)
+        {
+            lock (SyncRoot)
+            {
+                if (!_chunkGates.TryGetValue(index, out var entry) || !ReferenceEquals(entry.Gate, gate))
+                    return;
+                entry.Refs--;
+                if (entry.Refs <= 0)
+                {
+                    _chunkGates.Remove(index);
+                    gate.Dispose();
+                }
+                else
+                {
+                    _chunkGates[index] = entry;
+                }
+            }
+        }
+
+        public void DisposeThrottleGate()
+        {
+            lock (SyncRoot)
+            {
+                if (_throttleDisposed) return;
+                _throttleDisposed = true;
+            }
+            ThrottleGate.Dispose();
+        }
     }
 
     internal sealed class RelayerWebHost
@@ -996,6 +1094,7 @@ namespace FrostPeak.Relayer.Web
         private const int UploadChunkSize = 2 * 1024 * 1024;
         private static readonly TimeSpan UploadSessionIdleLifetime = TimeSpan.FromHours(4);
         private readonly ConcurrentDictionary<string, UploadSession> _uploadSessions = new(StringComparer.Ordinal);
+        private readonly object _uploadSessionsSync = new();
         private IHost? _host;
         private ShareRepository? _repository;
         private CancellationTokenSource? _cleanupCancellation;
@@ -1106,7 +1205,7 @@ namespace FrostPeak.Relayer.Web
     .upload-header { min-width: 0; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
     .upload-file-name { min-width: 0; overflow-wrap: anywhere; }
     .upload-status { flex: 0 0 auto; text-align: right; }
-    .upload-cancel { position: absolute; top: 0; right: 0; width: 28px; height: 28px; padding: 0; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 8px; color: var(--muted); background: var(--panel); cursor: pointer; line-height: 1; font-size: 18px; }
+    .upload-cancel { position: absolute; top: 50%; right: 0; transform: translateY(-50%); width: 28px; height: 28px; padding: 0; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 8px; color: var(--muted); background: var(--panel); cursor: pointer; line-height: 1; font-size: 18px; }
     .upload-cancel:hover { color: var(--ink); border-color: var(--accent); }
     .progress-track { height: 8px; margin-top: 9px; overflow: hidden; border-radius: 8px; background: var(--soft); }
     .progress-value { width: 0; height: 100%; border-radius: 8px; background: var(--accent); transition: width .12s linear; }
@@ -1726,7 +1825,7 @@ namespace FrostPeak.Relayer.Web
       throw lastError || { status: 0, text: "" };
     }
     function createFileConcurrencyController(maximum) {
-      const maxLimit = Math.max(1, Math.min(10, Number(maximum) || 10));
+      const maxLimit = Math.max(1, Math.min(10, Number(maximum) || 2));
       const controller = {
         maxLimit,
         limit: maxLimit > 2 ? 2 : maxLimit,
@@ -2016,7 +2115,7 @@ namespace FrostPeak.Relayer.Web
         const uploadedAt = Date.parse(result.uploadedAtUtc);
         const expiresAt = Date.parse(result.expiresAtUtc);
         const customAddress = policy.customDownloadAddress || "";
-        const customHasProtocol = customAddress.startsWith("http://") || customAddress.startsWith("https://") || customAddress.startsWith("//");
+        const customHasProtocol = /^https?:\/\//i.test(customAddress) || customAddress.startsWith("//");
         const customPrefix = customHasProtocol ? "" : window.location.protocol + "//";
         const url = customAddress
           ? customPrefix + customAddress + "/d/" + result.code
@@ -2135,7 +2234,7 @@ namespace FrostPeak.Relayer.Web
                     .Where(hours => hours is > 0 && hours < maxLifetimeHours)
                     .Select(hours => hours!.Value).Distinct().OrderBy(hours => hours).Take(5).ToArray(),
                 string.IsNullOrWhiteSpace(settings.WebDisplayName) ? "<b>FrostPeak</b> Relayer" : settings.WebDisplayName,
-                    settings.CustomDownloadAddress,
+                    settings.EffectiveCustomDownloadAddress,
                     settings.UseDeduplication, settings.MaxUploadSpeedMbps, settings.EnableChunkedUpload,
                     settings.EffectiveMaxConcurrentUploads, settings.MaxDownloadSpeedMbps, settings.MaxConcurrentDownloads,
                     settings.AllowVisitorCustomDownloadCount,
@@ -2147,6 +2246,8 @@ namespace FrostPeak.Relayer.Web
             var maxRequestBytes = maxFileBytes + RequestOverheadBytes;
             var bindAddress = IPAddress.Parse(settings.EffectiveListenIp);
             var builder = Host.CreateDefaultBuilder()
+                .ConfigureLogging(logging => logging.ClearProviders())
+                .UseConsoleLifetime(options => options.SuppressStatusMessages = true)
                 .ConfigureWebHostDefaults(web =>
                 {
                     web.UseKestrel()
@@ -2166,7 +2267,7 @@ namespace FrostPeak.Relayer.Web
                     })
                         .ConfigureServices(services =>
                             services.Configure<FormOptions>(options => options.MultipartBodyLengthLimit = maxRequestBytes))
-                        .Configure(app => app.Run(context => HandleRequestAsync(context, repository, dataDirectory, policy, _uploadSessions)));
+                        .Configure(app => app.Run(context => HandleRequestAsync(context, repository, dataDirectory, policy, _uploadSessions, _uploadSessionsSync)));
                 });
 
             _host = builder.Build();
@@ -2212,9 +2313,11 @@ namespace FrostPeak.Relayer.Web
                         if (Volatile.Read(ref session.ActiveRequests) == 0
                             && session.LastActivityUtc <= DateTime.UtcNow.Subtract(UploadSessionIdleLifetime)
                             && uploadSessions.TryGetValue(id, out var current) && ReferenceEquals(current, session)
-                            && uploadSessions.TryRemove(id, out _)
-                            && session.Result is null)
-                            TryDelete(session.FilePath);
+                            && uploadSessions.TryRemove(id, out _))
+                        {
+                            session.DisposeThrottleGate();
+                            if (session.Result is null) TryDelete(session.FilePath);
+                        }
                     }
                     finally { session.CompletionGate.Release(); }
                 }
@@ -2223,12 +2326,18 @@ namespace FrostPeak.Relayer.Web
 
         private static void CleanupOrphanedUploadFiles(string dataDirectory)
         {
-            foreach (var filePath in Directory.EnumerateFiles(dataDirectory, ".upload-*.tmp", SearchOption.TopDirectoryOnly))
-                File.Delete(filePath);
+            try
+            {
+                foreach (var filePath in Directory.EnumerateFiles(dataDirectory, ".upload-*.tmp", SearchOption.TopDirectoryOnly))
+                    TryDelete(filePath);
+            }
+            catch
+            {
+            }
         }
 
         private static async Task HandleRequestAsync(HttpContext context, ShareRepository repository, string dataDirectory,
-            WebUploadPolicy policy, ConcurrentDictionary<string, UploadSession> uploadSessions)
+            WebUploadPolicy policy, ConcurrentDictionary<string, UploadSession> uploadSessions, object uploadSessionsSync)
         {
             var path = context.Request.Path.Value ?? "/";
             if (context.Request.Method == HttpMethods.Get && path.Equals("/favicon.ico", StringComparison.OrdinalIgnoreCase))
@@ -2267,7 +2376,7 @@ namespace FrostPeak.Relayer.Web
             }
             if (context.Request.Method == HttpMethods.Post && path.Equals("/api/uploads/init", StringComparison.OrdinalIgnoreCase))
             {
-                await InitializeUploadAsync(context, dataDirectory, policy, uploadSessions);
+                await InitializeUploadAsync(context, dataDirectory, policy, uploadSessions, uploadSessionsSync);
                 return;
             }
             var uploadSegments = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
@@ -2318,14 +2427,14 @@ namespace FrostPeak.Relayer.Web
         }
 
         private static async Task InitializeUploadAsync(HttpContext context, string dataDirectory,
-            WebUploadPolicy policy, ConcurrentDictionary<string, UploadSession> sessions)
+            WebUploadPolicy policy, ConcurrentDictionary<string, UploadSession> sessions, object sessionsSync)
         {
             UploadInitRequest? request;
             try { request = await context.Request.ReadFromJsonAsync<UploadInitRequest>(context.RequestAborted); }
             catch (JsonException) { request = null; }
-            var expectedChunkSize = request is null ? 0
+            var expectedChunkSize = request is null ? 0L
                 : policy.EnableChunkedUpload ? UploadChunkSize
-                : request.FileSize is > int.MaxValue ? -1 : (int)Math.Max(1, request.FileSize);
+                : Math.Max(1L, request.FileSize);
             if (request is null || !Guid.TryParseExact(request.RequestId, "N", out _)
                 || request.FileSize < 0 || request.FileSize > policy.MaxFileBytes
                 || string.IsNullOrWhiteSpace(request.FileName)
@@ -2350,7 +2459,7 @@ namespace FrostPeak.Relayer.Web
 
             var id = request.RequestId.ToLowerInvariant();
             UploadSession session;
-            lock (sessions)
+            lock (sessionsSync)
             {
                 if (sessions.TryGetValue(id, out var existing))
                 {
@@ -2402,102 +2511,112 @@ namespace FrostPeak.Relayer.Web
                 return;
             }
             var offset = (long)index * session.ChunkSize;
-            var expectedLength = (int)Math.Min(session.ChunkSize, session.FileSize - offset);
+            var expectedLength = Math.Min(session.ChunkSize, session.FileSize - offset);
             if (context.Request.ContentLength != expectedLength)
             {
                 await WriteErrorAsync(context, StatusCodes.Status400BadRequest, "invalid_upload_chunk");
                 return;
             }
 
-            var chunkGate = session.ChunkGates.GetOrAdd(index, static _ => new SemaphoreSlim(1, 1));
-            await chunkGate.WaitAsync(context.RequestAborted);
-            Interlocked.Increment(ref session.ActiveRequests);
+            var chunkGate = session.AcquireChunkGate(index);
+            var gateEntered = false;
             try
             {
-                if (!sessions.TryGetValue(id, out var current) || !ReferenceEquals(current, session))
+                await chunkGate.WaitAsync(context.RequestAborted);
+                gateEntered = true;
+                Interlocked.Increment(ref session.ActiveRequests);
+                try
                 {
-                    await WriteErrorAsync(context, StatusCodes.Status404NotFound, "upload_session_not_found");
-                    return;
-                }
-                bool alreadyCompleted;
-                bool alreadyAccepted;
-                lock (session.SyncRoot)
-                {
-                    alreadyCompleted = session.Result is not null;
-                    alreadyAccepted = session.AcceptedChunks.Contains(index);
-                }
-                if (alreadyCompleted)
-                {
-                    await WriteErrorAsync(context, StatusCodes.Status409Conflict, "upload_already_completed");
-                    return;
-                }
-                if (alreadyAccepted)
-                {
-                    context.Response.StatusCode = StatusCodes.Status204NoContent;
-                    return;
-                }
-
-                await using var output = new FileStream(session.FilePath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite,
-                    32768, FileOptions.Asynchronous | FileOptions.RandomAccess);
-                output.Position = offset;
-                var buffer = new byte[32768];
-                var received = 0;
-                var maxBytesPerSecond = policy.MaxUploadSpeedMbps is int speedMbps && speedMbps > 0
-                    ? (long)speedMbps * 1_000_000L / 8L : (long?)null;
-                while (received < expectedLength)
-                {
-                    int read;
-                    if (maxBytesPerSecond is long limit)
+                    if (!sessions.TryGetValue(id, out var current) || !ReferenceEquals(current, session))
                     {
-                        await session.ThrottleGate.WaitAsync(context.RequestAborted);
-                        try
-                        {
-                            read = await context.Request.Body.ReadAsync(
-                                buffer.AsMemory(0, Math.Min(buffer.Length, expectedLength - received)), context.RequestAborted);
-                            if (read > 0)
-                            {
-                                session.LastActivityUtc = DateTime.UtcNow;
-                                if (!session.ThrottleStarted)
-                                {
-                                    session.ThrottleClock.Restart();
-                                    session.ThrottleStarted = true;
-                                }
-                                session.ThrottledBytes += read;
-                                var targetElapsed = TimeSpan.FromSeconds(session.ThrottledBytes / (double)limit);
-                                var delay = targetElapsed - session.ThrottleClock.Elapsed;
-                                if (delay > TimeSpan.Zero) await Task.Delay(delay, context.RequestAborted);
-                            }
-                        }
-                        finally { session.ThrottleGate.Release(); }
+                        await WriteErrorAsync(context, StatusCodes.Status404NotFound, "upload_session_not_found");
+                        return;
                     }
-                    else
-                        read = await context.Request.Body.ReadAsync(
-                            buffer.AsMemory(0, Math.Min(buffer.Length, expectedLength - received)), context.RequestAborted);
-                    if (read == 0) break;
-                    if (maxBytesPerSecond is null) session.LastActivityUtc = DateTime.UtcNow;
-                    await output.WriteAsync(buffer.AsMemory(0, read), context.RequestAborted);
-                    received += read;
+                    bool alreadyCompleted;
+                    bool alreadyAccepted;
+                    lock (session.SyncRoot)
+                    {
+                        alreadyCompleted = session.Result is not null;
+                        alreadyAccepted = session.AcceptedChunks.Contains(index);
+                    }
+                    if (alreadyCompleted)
+                    {
+                        await WriteErrorAsync(context, StatusCodes.Status409Conflict, "upload_already_completed");
+                        return;
+                    }
+                    if (alreadyAccepted)
+                    {
+                        context.Response.StatusCode = StatusCodes.Status204NoContent;
+                        return;
+                    }
+
+                    await using var output = new FileStream(session.FilePath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite,
+                        32768, FileOptions.Asynchronous | FileOptions.RandomAccess);
+                    output.Position = offset;
+                    var buffer = new byte[32768];
+                    var received = 0L;
+                    var maxBytesPerSecond = policy.MaxUploadSpeedMbps is int speedMbps && speedMbps > 0
+                        ? (long)speedMbps * 1_000_000L / 8L : (long?)null;
+                    while (received < expectedLength)
+                    {
+                        int read;
+                        if (maxBytesPerSecond is long limit)
+                        {
+                            await session.ThrottleGate.WaitAsync(context.RequestAborted);
+                            try
+                            {
+                                read = await context.Request.Body.ReadAsync(
+                                    buffer.AsMemory(0, (int)Math.Min(buffer.Length, expectedLength - received)), context.RequestAborted);
+                                if (read > 0)
+                                {
+                                    session.LastActivityUtc = DateTime.UtcNow;
+                                    if (!session.ThrottleStarted)
+                                    {
+                                        session.ThrottleClock.Restart();
+                                        session.ThrottleStarted = true;
+                                    }
+                                    session.ThrottledBytes += read;
+                                    var targetElapsed = TimeSpan.FromSeconds(session.ThrottledBytes / (double)limit);
+                                    var delay = targetElapsed - session.ThrottleClock.Elapsed;
+                                    if (delay > TimeSpan.Zero) await Task.Delay(delay, context.RequestAborted);
+                                }
+                            }
+                            finally { session.ThrottleGate.Release(); }
+                        }
+                        else
+                            read = await context.Request.Body.ReadAsync(
+                                buffer.AsMemory(0, (int)Math.Min(buffer.Length, expectedLength - received)), context.RequestAborted);
+                        if (read == 0) break;
+                        if (maxBytesPerSecond is null) session.LastActivityUtc = DateTime.UtcNow;
+                        await output.WriteAsync(buffer.AsMemory(0, read), context.RequestAborted);
+                        received += read;
+                    }
+                    if (received != expectedLength)
+                    {
+                        await WriteErrorAsync(context, StatusCodes.Status400BadRequest, "incomplete_upload_chunk");
+                        return;
+                    }
+                    await output.FlushAsync(context.RequestAborted);
+                    lock (session.SyncRoot) session.AcceptedChunks.Add(index);
+                    session.LastActivityUtc = DateTime.UtcNow;
+                    context.Response.StatusCode = StatusCodes.Status204NoContent;
                 }
-                if (received != expectedLength)
+                catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested) { }
+                catch (IOException)
                 {
-                    await WriteErrorAsync(context, StatusCodes.Status400BadRequest, "incomplete_upload_chunk");
-                    return;
+                    if (!context.Response.HasStarted)
+                        await WriteErrorAsync(context, StatusCodes.Status500InternalServerError, "upload_failed");
                 }
-                await output.FlushAsync(context.RequestAborted);
-                lock (session.SyncRoot) session.AcceptedChunks.Add(index);
-                session.LastActivityUtc = DateTime.UtcNow;
-                context.Response.StatusCode = StatusCodes.Status204NoContent;
+                finally
+                {
+                    Interlocked.Decrement(ref session.ActiveRequests);
+                }
             }
             catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested) { }
-            catch (IOException)
-            {
-                if (!context.Response.HasStarted)
-                    await WriteErrorAsync(context, StatusCodes.Status500InternalServerError, "upload_failed");
-            }
             finally
             {
-                Interlocked.Decrement(ref session.ActiveRequests);
-                chunkGate.Release();
+                if (gateEntered) chunkGate.Release();
+                session.ReleaseChunkGate(index, chunkGate);
             }
         }
 
@@ -2541,6 +2660,7 @@ namespace FrostPeak.Relayer.Web
                     context.RequestAborted);
                 session.LastActivityUtc = DateTime.UtcNow;
                 session.Finalizing = false;
+                session.DisposeThrottleGate();
                 await WriteUploadResultAsync(context, session.Result);
             }
             catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
@@ -2603,6 +2723,7 @@ namespace FrostPeak.Relayer.Web
                 }
                 if (session.Result is null && sessions.TryRemove(id, out var removed))
                 {
+                    removed.DisposeThrottleGate();
                     TryDelete(removed.FilePath);
                 }
                 context.Response.StatusCode = StatusCodes.Status204NoContent;
@@ -2763,13 +2884,34 @@ namespace FrostPeak.Relayer.Web
                 ? policy.CustomScript
                 : string.Empty;
             var faviconVersion = Convert.ToHexString(SHA256.HashData(policy.ClientIconBytes))[..12];
-            var page = HomePage
-                .Replace("<!--CUSTOM_CSS-->", customCss, StringComparison.Ordinal)
-                .Replace("<!--CUSTOM_SCRIPT-->", customScript, StringComparison.Ordinal);
-            page = page.Replace("href=\"/favicon.ico\"", $"href=\"/favicon.ico?v={faviconVersion}\"", StringComparison.Ordinal);
+            var page = HomePage.Replace("href=\"/favicon.ico\"", $"href=\"/favicon.ico?v={faviconVersion}\"", StringComparison.Ordinal);
             if (!string.IsNullOrEmpty(error))
                 page = page.Replace("<body>", $"<body data-server-verify=\"{error}\">", StringComparison.Ordinal);
+            page = InjectCustomMarkup(page, customCss, customScript);
             await context.Response.WriteAsync(page, context.RequestAborted);
+        }
+
+        private static string InjectCustomMarkup(string page, string customCss, string customScript)
+        {
+            const string cssMarker = "<!--CUSTOM_CSS-->";
+            const string scriptMarker = "<!--CUSTOM_SCRIPT-->";
+            var cssIndex = page.IndexOf(cssMarker, StringComparison.Ordinal);
+            var scriptIndex = page.IndexOf(scriptMarker, StringComparison.Ordinal);
+            if (cssIndex < 0 && scriptIndex < 0) return page;
+            if (cssIndex >= 0 && scriptIndex >= 0 && cssIndex < scriptIndex)
+            {
+                var builder = new StringBuilder(page.Length + customCss.Length + customScript.Length);
+                builder.Append(page, 0, cssIndex);
+                builder.Append(customCss);
+                var betweenStart = cssIndex + cssMarker.Length;
+                builder.Append(page, betweenStart, scriptIndex - betweenStart);
+                builder.Append(customScript);
+                builder.Append(page, scriptIndex + scriptMarker.Length, page.Length - scriptIndex - scriptMarker.Length);
+                return builder.ToString();
+            }
+            return page
+                .Replace(cssMarker, customCss, StringComparison.Ordinal)
+                .Replace(scriptMarker, customScript, StringComparison.Ordinal);
         }
 
         private static string RemoveExternalCssReferences(string css)
@@ -3299,4 +3441,986 @@ namespace FrostPeak.Relayer.Web
             return new string(code);
         }
     }
+}
+
+namespace FrostPeak.Relayer.Runtime
+{
+    using FrostPeak.Relayer.Configuration;
+
+    internal static class AppMetadata
+    {
+        public const string ProductName = "FrostPeak Relayer";
+        public const string Copyright = "© FrostPeak Studio";
+        public const string RuntimeSummary = ".NET 10 · ASP.NET Core 10 · Microsoft.Data.Sqlite 10";
+        public const string License = "GPL-3.0";
+
+        public static string Architecture =>
+            RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64 ? "arm64" : "x64";
+
+        public static string Version => ResolveVersion();
+
+#if RELAYER_CORE
+        public static string ReleaseSummary => $"Core {Architecture} {Version} | {License}";
+#else
+        public static string ReleaseSummary => $"{Architecture} {Version} | {License}";
+#endif
+
+        public static string GetAboutText() => string.Join(
+            Environment.NewLine,
+            ProductName,
+            ReleaseSummary,
+            RuntimeSummary,
+            Copyright);
+
+        private static string ResolveVersion()
+        {
+            var raw = Assembly.GetExecutingAssembly()
+                .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
+                .InformationalVersion;
+            if (string.IsNullOrWhiteSpace(raw)) return "v26.1202";
+            var plusIndex = raw.IndexOf('+');
+            if (plusIndex >= 0) raw = raw[..plusIndex];
+            return raw.StartsWith('v') ? raw : $"v{raw}";
+        }
+    }
+
+    internal static class AutoStartManager
+    {
+        private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const string StartupApprovedRunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+        private const string RunValueName = "FrostPeakRelayer";
+
+        public static string? GetCurrentExecutablePath() =>
+            NormalizeExecutablePath(Environment.ProcessPath);
+
+        public static string? NormalizeExecutablePath(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            try
+            {
+                return Path.GetFullPath(path.Trim().Trim('"'));
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static string? ExtractRegisteredExecutablePath(string? command)
+        {
+            if (string.IsNullOrWhiteSpace(command)) return null;
+            var trimmed = command.Trim();
+            if (trimmed.StartsWith('"'))
+            {
+                var endQuote = trimmed.IndexOf('"', 1);
+                return NormalizeExecutablePath(endQuote > 1 ? trimmed[1..endQuote] : trimmed);
+            }
+
+            if (File.Exists(trimmed) || trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                return NormalizeExecutablePath(trimmed);
+
+            var exeIndex = trimmed.IndexOf(".exe ", StringComparison.OrdinalIgnoreCase);
+            if (exeIndex >= 0)
+                return NormalizeExecutablePath(trimmed[..(exeIndex + 4)]);
+
+            var spaceIndex = trimmed.IndexOfAny([' ', '\t']);
+            return NormalizeExecutablePath(spaceIndex > 0 ? trimmed[..spaceIndex] : trimmed);
+        }
+
+        public static bool IsDisabledInTaskManager()
+        {
+            using var approvedKey = Registry.CurrentUser.OpenSubKey(StartupApprovedRunKeyPath, writable: false);
+            return approvedKey?.GetValue(RunValueName) is byte[] state && state.Length > 0 && (state[0] & 1) != 0;
+        }
+
+        public static void SyncPathOnStartup()
+        {
+            if (IsDisabledInTaskManager())
+            {
+                DeleteEntries();
+                return;
+            }
+
+            using var runKey = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
+            var registeredPath = ExtractRegisteredExecutablePath(runKey?.GetValue(RunValueName) as string);
+            if (registeredPath is null)
+                return;
+
+            var currentPath = GetCurrentExecutablePath();
+            if (string.IsNullOrWhiteSpace(currentPath)
+                || string.Equals(registeredPath, currentPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            if (!File.Exists(registeredPath))
+                Apply(true);
+        }
+
+        public static void DeleteEntries()
+        {
+            using var runKey = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: true);
+            runKey?.DeleteValue(RunValueName, throwOnMissingValue: false);
+
+            using var approvedKey = Registry.CurrentUser.OpenSubKey(StartupApprovedRunKeyPath, writable: true);
+            approvedKey?.DeleteValue(RunValueName, throwOnMissingValue: false);
+        }
+
+        public static void Apply(bool enabled)
+        {
+            DeleteEntries();
+            if (!enabled)
+                return;
+
+            var executable = GetCurrentExecutablePath();
+            if (string.IsNullOrWhiteSpace(executable))
+                throw new InvalidOperationException("Unable to determine current executable path.");
+
+            using var runKey = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: true)
+                ?? Registry.CurrentUser.CreateSubKey(RunKeyPath, writable: true);
+            runKey.SetValue(RunValueName, $"\"{executable}\"");
+
+            using var approvedKey = Registry.CurrentUser.OpenSubKey(StartupApprovedRunKeyPath, writable: true)
+                ?? Registry.CurrentUser.CreateSubKey(StartupApprovedRunKeyPath, writable: true);
+            approvedKey.SetValue(RunValueName, new byte[] { 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, RegistryValueKind.Binary);
+        }
+
+        public static bool IsEnabled()
+        {
+            if (IsDisabledInTaskManager())
+            {
+                DeleteEntries();
+                return false;
+            }
+
+            using var runKey = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
+            var registeredPath = ExtractRegisteredExecutablePath(runKey?.GetValue(RunValueName) as string);
+            if (registeredPath is null)
+                return false;
+
+            var currentPath = GetCurrentExecutablePath();
+            if (!string.IsNullOrWhiteSpace(currentPath)
+                && !string.Equals(registeredPath, currentPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            return File.Exists(registeredPath);
+        }
+
+        public static bool Toggle()
+        {
+            SyncPathOnStartup();
+            var next = !IsEnabled();
+            Apply(next);
+            return next;
+        }
+    }
+
+    internal static class RelaunchCoordinator
+    {
+        public const string RelaunchArgument = "--relaunch";
+        private static readonly TimeSpan HandshakeAckTimeout = TimeSpan.FromSeconds(10);
+
+        public static bool IsRelaunchArguments(string[] args, out int parentPid, out string readyEventName, out string ackEventName)
+        {
+            if (args.Length == 4
+                && string.Equals(args[0], RelaunchArgument, StringComparison.OrdinalIgnoreCase)
+                && int.TryParse(args[1], NumberStyles.None, CultureInfo.InvariantCulture, out parentPid)
+                && !string.IsNullOrWhiteSpace(args[2])
+                && !string.IsNullOrWhiteSpace(args[3]))
+            {
+                readyEventName = args[2];
+                ackEventName = args[3];
+                return true;
+            }
+
+            parentPid = 0;
+            readyEventName = string.Empty;
+            ackEventName = string.Empty;
+            return false;
+        }
+
+        public static async Task<bool> TryStartRelaunchHelperAsync(string executable)
+        {
+            const int maxAttempts = 3;
+            var readyWaitTimeout = TimeSpan.FromSeconds(5);
+            Process? helper = null;
+            EventWaitHandle? readyEvent = null;
+            EventWaitHandle? ackEvent = null;
+            try
+            {
+                for (var attempt = 0; attempt < maxAttempts; attempt++)
+                {
+                    if (helper is null || helper.HasExited)
+                    {
+                        helper?.Dispose();
+                        readyEvent?.Dispose();
+                        ackEvent?.Dispose();
+                        helper = null;
+                        var readyName = $@"Local\FrostPeak.Relayer.RestartReady.{Guid.NewGuid():N}";
+                        var ackName = $@"Local\FrostPeak.Relayer.RestartAck.{Guid.NewGuid():N}";
+                        readyEvent = new EventWaitHandle(false, EventResetMode.ManualReset, readyName);
+                        ackEvent = new EventWaitHandle(false, EventResetMode.ManualReset, ackName);
+                        try
+                        {
+                            helper = Process.Start(new ProcessStartInfo(executable)
+                            {
+                                UseShellExecute = false,
+                                CreateNoWindow = true,
+                                ArgumentList =
+                                {
+                                    RelaunchArgument,
+                                    Environment.ProcessId.ToString(CultureInfo.InvariantCulture),
+                                    readyName,
+                                    ackName
+                                }
+                            });
+                        }
+                        catch
+                        {
+                            helper = null;
+                        }
+                    }
+
+                    if (helper is not null && readyEvent is not null && ackEvent is not null)
+                    {
+                        var currentHelper = helper;
+                        var currentReady = readyEvent;
+                        var readyReceived = await Task.Run(() =>
+                        {
+                            var deadline = Environment.TickCount64 + (long)readyWaitTimeout.TotalMilliseconds;
+                            while (true)
+                            {
+                                if (currentReady.WaitOne(50)) return true;
+                                if (currentHelper.HasExited || Environment.TickCount64 >= deadline) return false;
+                            }
+                        });
+                        if (readyReceived && !helper.HasExited)
+                        {
+                            ackEvent.Set();
+                            return true;
+                        }
+                    }
+                }
+
+                if (helper is not null && !helper.HasExited)
+                {
+                    try { helper.Kill(); } catch { }
+                }
+                return false;
+            }
+            finally
+            {
+                helper?.Dispose();
+                readyEvent?.Dispose();
+                ackEvent?.Dispose();
+            }
+        }
+
+        public static bool WaitAndRelaunchParent(int parentPid, string readyEventName, string ackEventName)
+        {
+            Process? parentProcess = null;
+            try
+            {
+                parentProcess = Process.GetProcessById(parentPid);
+                using var readyEvent = EventWaitHandle.OpenExisting(readyEventName);
+                using var ackEvent = EventWaitHandle.OpenExisting(ackEventName);
+                readyEvent.Set();
+                if (!ackEvent.WaitOne(HandshakeAckTimeout))
+                    return true;
+
+                try
+                {
+                    parentProcess.WaitForExit();
+                }
+                catch (InvalidOperationException)
+                {
+                }
+            }
+            catch
+            {
+                return true;
+            }
+            finally
+            {
+                parentProcess?.Dispose();
+            }
+
+            var executable = AutoStartManager.GetCurrentExecutablePath();
+            if (string.IsNullOrWhiteSpace(executable))
+                return false;
+
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                if (attempt > 0) Thread.Sleep(200);
+                try
+                {
+                    using var started = Process.Start(new ProcessStartInfo(executable)
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    });
+                    if (started is not null)
+                        return true;
+                }
+                catch
+                {
+                }
+            }
+
+            return false;
+        }
+    }
+
+    internal enum ControlCommandResult
+    {
+        Succeeded,
+        NotRunning,
+        Failed
+    }
+
+    internal static class ControlIpc
+    {
+        public const string InstanceMutexName = @"Local\FrostPeak.Relayer.SingleInstance";
+
+        private static string GetPipeName()
+        {
+            using var current = Process.GetCurrentProcess();
+            return $"FrostPeak.Relayer.Control.{current.SessionId}";
+        }
+
+        public static bool IsInstanceRunning()
+        {
+            try
+            {
+                if (!Mutex.TryOpenExisting(InstanceMutexName, out var existing))
+                    return false;
+                existing.Dispose();
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static ControlCommandResult SendCommand(string command)
+        {
+            if (!IsInstanceRunning())
+                return ControlCommandResult.NotRunning;
+
+            try
+            {
+                using var client = new NamedPipeClientStream(".", GetPipeName(), PipeDirection.InOut, PipeOptions.CurrentUserOnly);
+                client.Connect(3000);
+                var utf8 = new UTF8Encoding(false);
+                using var writer = new StreamWriter(client, utf8, 1024, leaveOpen: true) { AutoFlush = true };
+                using var reader = new StreamReader(client, utf8, false, 1024, leaveOpen: true);
+                writer.WriteLine(command);
+                using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                var response = reader.ReadLineAsync(readCts.Token).GetAwaiter().GetResult();
+                if (string.IsNullOrWhiteSpace(response) || !response.StartsWith("OK:", StringComparison.Ordinal))
+                    return ControlCommandResult.Failed;
+
+                if (int.TryParse(response.AsSpan(3), NumberStyles.None, CultureInfo.InvariantCulture, out var pid))
+                {
+                    try
+                    {
+                        using var targetProcess = Process.GetProcessById(pid);
+                        return targetProcess.WaitForExit(15000) ? ControlCommandResult.Succeeded : ControlCommandResult.Failed;
+                    }
+                    catch (ArgumentException)
+                    {
+                        return ControlCommandResult.Succeeded;
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        return ControlCommandResult.Succeeded;
+                    }
+                }
+                return ControlCommandResult.Succeeded;
+            }
+            catch
+            {
+                return IsInstanceRunning() ? ControlCommandResult.Failed : ControlCommandResult.NotRunning;
+            }
+        }
+
+        public sealed class Server : IDisposable
+        {
+            private readonly Func<string, Task<bool>> _handler;
+            private readonly CancellationTokenSource _cts = new();
+            private readonly string _pipeName = GetPipeName();
+            private readonly Task _loopTask;
+
+            public Server(Func<string, Task<bool>> handler)
+            {
+                _handler = handler;
+                _loopTask = Task.Run(ListenAsync);
+            }
+
+            private async Task ListenAsync()
+            {
+                var utf8 = new UTF8Encoding(false);
+                while (!_cts.IsCancellationRequested)
+                {
+                    NamedPipeServerStream? server = null;
+                    try
+                    {
+                        server = new NamedPipeServerStream(
+                            _pipeName,
+                            PipeDirection.InOut,
+                            1,
+                            PipeTransmissionMode.Byte,
+                            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                        await server.WaitForConnectionAsync(_cts.Token).ConfigureAwait(false);
+                        using var reader = new StreamReader(server, utf8, false, 1024, leaveOpen: true);
+                        using var writer = new StreamWriter(server, utf8, 1024, leaveOpen: true) { AutoFlush = true };
+                        var command = await reader.ReadLineAsync(_cts.Token).ConfigureAwait(false);
+                        var succeeded = !string.IsNullOrWhiteSpace(command)
+                            && await _handler(command.Trim().ToUpperInvariant()).ConfigureAwait(false);
+                        await writer.WriteLineAsync(succeeded ? $"OK:{Environment.ProcessId}" : "ERR").ConfigureAwait(false);
+                        await writer.FlushAsync().ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    catch
+                    {
+                    }
+                    finally
+                    {
+                        server?.Dispose();
+                    }
+                }
+            }
+
+            public void Dispose()
+            {
+                if (_cts.IsCancellationRequested) return;
+                _cts.Cancel();
+                try { _loopTask.Wait(500); } catch { }
+                _cts.Dispose();
+            }
+        }
+    }
+
+    internal static class CliCommandRunner
+    {
+        private sealed class ConsoleAttachmentScope : IDisposable
+        {
+#if !RELAYER_CORE
+            private readonly bool _attached;
+
+            public ConsoleAttachmentScope(bool attached) => _attached = attached;
+#endif
+
+            public void Dispose()
+            {
+                try { Console.Out.Flush(); } catch { }
+                try { Console.Error.Flush(); } catch { }
+#if !RELAYER_CORE
+                if (_attached)
+                    try { FreeConsole(); } catch { }
+#endif
+            }
+        }
+
+#if !RELAYER_CORE
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool AttachConsole(int dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool FreeConsole();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GetStdHandle(int nStdHandle);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetFileType(IntPtr hFile);
+
+        private const int AttachParentProcess = -1;
+        private const int StdOutputHandle = -11;
+        private const int StdErrorHandle = -12;
+        private const uint FileTypeDisk = 0x0001;
+        private const uint FileTypePipe = 0x0003;
+#endif
+
+        public static bool TryRun(string[] args, out int exitCode)
+        {
+            if (args.Length == 0
+                || RelaunchCoordinator.IsRelaunchArguments(args, out _, out _, out _)
+#if RELAYER_CORE
+                || CoreHostRunner.IsDaemonArguments(args, out _)
+#endif
+                )
+            {
+                exitCode = 0;
+                return false;
+            }
+
+            using var consoleScope = AttachConsoleForCli(out var padOutput, out var padError);
+            if (args.Length != 1)
+            {
+                WriteCliLine(Console.Error, padError, "Invalid arguments. Run \"help\" to list available commands.");
+                exitCode = 1;
+                return true;
+            }
+
+            var command = args[0].Trim().ToLowerInvariant();
+            switch (command)
+            {
+                case "help":
+                case "--help":
+                case "-h":
+                    WriteCliLine(Console.Out, padOutput, GetHelpText());
+                    exitCode = 0;
+                    return true;
+                case "config":
+                    WriteCliLine(Console.Out, padOutput, GetDefaultConfigText());
+                    exitCode = 0;
+                    return true;
+                case "startup":
+                    try
+                    {
+                        WriteCliLine(Console.Out, padOutput, AutoStartManager.Toggle() ? "on" : "off");
+                        exitCode = 0;
+                    }
+                    catch (Exception ex)
+                    {
+                        WriteCliLine(Console.Error, padError, ex.Message);
+                        exitCode = 1;
+                    }
+                    return true;
+                case "about":
+                    WriteCliLine(Console.Out, padOutput, AppMetadata.GetAboutText());
+                    exitCode = 0;
+                    return true;
+                case "restart":
+                case "exit":
+                {
+                    var result = ControlIpc.SendCommand(command == "restart" ? "RESTART" : "EXIT");
+                    if (result == ControlCommandResult.Succeeded)
+                    {
+                        exitCode = 0;
+                        return true;
+                    }
+                    WriteCliLine(Console.Error, padError, result == ControlCommandResult.NotRunning ? "Not running" : "unsuccessful");
+                    exitCode = 1;
+                    return true;
+                }
+                default:
+                    WriteCliLine(Console.Error, padError, $"Unknown command \"{args[0]}\". Run \"help\" to list available commands.");
+                    exitCode = 1;
+                    return true;
+            }
+        }
+
+        private static void WriteCliLine(TextWriter writer, bool padForAttachedConsole, string text)
+        {
+            if (padForAttachedConsole)
+            {
+                var leadingLines = GetLeadingBlankLineCount();
+                for (var index = 0; index < leadingLines; index++)
+                    writer.WriteLine();
+            }
+            writer.WriteLine(text);
+            if (padForAttachedConsole)
+                writer.WriteLine();
+        }
+
+#if !RELAYER_CORE
+        private static int GetLeadingBlankLineCount()
+        {
+            try
+            {
+                return Console.CursorLeft > 0 ? 2 : 1;
+            }
+            catch
+            {
+                return 2;
+            }
+        }
+
+        private static bool IsRedirectedHandle(int stdHandle)
+        {
+            var handle = GetStdHandle(stdHandle);
+            if (handle == IntPtr.Zero || handle == new IntPtr(-1))
+                return false;
+            var fileType = GetFileType(handle);
+            return fileType is FileTypeDisk or FileTypePipe;
+        }
+
+        private static ConsoleAttachmentScope AttachConsoleForCli(out bool padOutput, out bool padError)
+        {
+            var utf8 = new UTF8Encoding(false);
+            var outputRedirected = IsRedirectedHandle(StdOutputHandle);
+            var errorRedirected = IsRedirectedHandle(StdErrorHandle);
+            var attached = false;
+            if ((!outputRedirected || !errorRedirected) && AttachConsole(AttachParentProcess))
+            {
+                attached = true;
+                try { Console.OutputEncoding = utf8; } catch { }
+                if (!outputRedirected)
+                {
+                    var stream = Console.OpenStandardOutput();
+                    if (stream != Stream.Null)
+                        Console.SetOut(new StreamWriter(stream, utf8) { AutoFlush = true });
+                }
+                if (!errorRedirected)
+                {
+                    var stream = Console.OpenStandardError();
+                    if (stream != Stream.Null)
+                        Console.SetError(new StreamWriter(stream, utf8) { AutoFlush = true });
+                }
+            }
+            else
+            {
+                try { Console.OutputEncoding = utf8; } catch { }
+            }
+            padOutput = attached && !outputRedirected;
+            padError = attached && !errorRedirected;
+            return new ConsoleAttachmentScope(attached);
+        }
+#else
+        private static int GetLeadingBlankLineCount() => 0;
+
+        private static ConsoleAttachmentScope AttachConsoleForCli(out bool padOutput, out bool padError)
+        {
+            try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }
+            padOutput = false;
+            padError = false;
+            return new ConsoleAttachmentScope();
+        }
+#endif
+
+        private static string GetHelpText() => string.Join(
+            Environment.NewLine,
+            "You can use the following commands",
+            "config - List the default configuration used when left blank",
+            "startup - Toggle automatic startup",
+            "about - View software information",
+            "restart - Rerun the application; changes to `config.json` will only take effect after a restart.",
+            "exit - Safely exit the program");
+
+        private static string GetDefaultConfigText() => string.Join(
+            Environment.NewLine,
+            "!!! This is the default value when left blank; please refer to the actual configuration in `config.json`. !!!",
+            "WebDisplayName: \"<b>FrostPeak</b> Relayer\"",
+            "ClientIconData: \"(default icon)\"",
+            "ClientIconMimeType: \"image/x-icon\"",
+            "CustomDownloadAddress: \"\"",
+            "ListenIp: \"0.0.0.0\"",
+            "Port: \"48000\"",
+            "StoragePath: \"/\"",
+            "UseDeduplication: \"true\"",
+            "MaxFileSizeMb: \"100\"",
+            "MaxLifetimeHours: \"168\"",
+            "AllowVisitorCustomLifetime: \"false\"",
+            "PresetLifetimeHours: []",
+            "AllowVisitorCustomDownloadCount: \"true\"",
+            "MaxUploadSpeedMbps: \"0\"",
+            "EnableChunkedUpload: \"true\"",
+            "MaxConcurrentUploads: \"2\"",
+            "MaxDownloadSpeedMbps: \"0\"",
+            "MaxConcurrentDownloads: \"0\"",
+            "IpRestrictionMode: \"disabled\"",
+            "IpRestrictionEntries: \"\"",
+            "EnableCustomCss: \"false\"",
+            "CustomCss: \"<style></style>\"",
+            "EnableCustomScript: \"false\"",
+            "CustomScript: \"<script></script>\"");
+    }
+
+#if RELAYER_CORE
+    internal static class CoreHostRunner
+    {
+        private const string DaemonArgument = "--daemon";
+        private const uint DetachedProcess = 0x00000008;
+        private const uint CreateNewProcessGroup = 0x00000200;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct StartupInfo
+        {
+            public int cb;
+            public string? lpReserved;
+            public string? lpDesktop;
+            public string? lpTitle;
+            public int dwX;
+            public int dwY;
+            public int dwXSize;
+            public int dwYSize;
+            public int dwXCountChars;
+            public int dwYCountChars;
+            public int dwFillAttribute;
+            public int dwFlags;
+            public short wShowWindow;
+            public short cbReserved2;
+            public IntPtr lpReserved2;
+            public IntPtr hStdInput;
+            public IntPtr hStdOutput;
+            public IntPtr hStdError;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ProcessInformation
+        {
+            public IntPtr hProcess;
+            public IntPtr hThread;
+            public int dwProcessId;
+            public int dwThreadId;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool CreateProcessW(
+            string? lpApplicationName,
+            StringBuilder lpCommandLine,
+            IntPtr lpProcessAttributes,
+            IntPtr lpThreadAttributes,
+            bool bInheritHandles,
+            uint dwCreationFlags,
+            IntPtr lpEnvironment,
+            string? lpCurrentDirectory,
+            ref StartupInfo lpStartupInfo,
+            out ProcessInformation lpProcessInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        public static bool IsDaemonArguments(string[] args, out string bootPipeName)
+        {
+            if (args.Length == 2
+                && string.Equals(args[0], DaemonArgument, StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(args[1]))
+            {
+                bootPipeName = args[1];
+                return true;
+            }
+            bootPipeName = string.Empty;
+            return false;
+        }
+
+        public static int LaunchDetachedDaemon() => LaunchDetachedDaemonAsync().GetAwaiter().GetResult();
+
+        public static int RunDaemon(string bootPipeName) => RunDaemonAsync(bootPipeName).GetAwaiter().GetResult();
+
+        private static async Task<int> LaunchDetachedDaemonAsync()
+        {
+            if (ControlIpc.IsInstanceRunning())
+            {
+                Console.Out.WriteLine("already running");
+                return 1;
+            }
+
+            var executable = AutoStartManager.GetCurrentExecutablePath();
+            if (string.IsNullOrWhiteSpace(executable))
+            {
+                Console.Error.WriteLine("Unable to determine current executable path.");
+                return 1;
+            }
+
+            var bootPipeName = $"FrostPeak.Relayer.Boot.{Guid.NewGuid():N}";
+            using var bootPipe = new NamedPipeServerStream(
+                bootPipeName,
+                PipeDirection.In,
+                1,
+                PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+
+            var startupInfo = new StartupInfo { cb = Marshal.SizeOf<StartupInfo>() };
+            var commandLine = new StringBuilder($"\"{executable}\" {DaemonArgument} {bootPipeName}");
+            if (!CreateProcessW(
+                executable,
+                commandLine,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                false,
+                DetachedProcess | CreateNewProcessGroup,
+                IntPtr.Zero,
+                Environment.CurrentDirectory,
+                ref startupInfo,
+                out var processInfo))
+            {
+                Console.Error.WriteLine("Unable to start Relayer.");
+                return 1;
+            }
+
+            Process? daemonProcess = null;
+            try
+            {
+                CloseHandle(processInfo.hThread);
+                CloseHandle(processInfo.hProcess);
+                try { daemonProcess = Process.GetProcessById(processInfo.dwProcessId); } catch { }
+
+                using var bootCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                var connectTask = bootPipe.WaitForConnectionAsync(bootCts.Token);
+                while (!connectTask.IsCompleted)
+                {
+                    if (daemonProcess is { HasExited: true })
+                    {
+                        await Task.WhenAny(connectTask, Task.Delay(200)).ConfigureAwait(false);
+                        if (!connectTask.IsCompleted)
+                            bootCts.Cancel();
+                        break;
+                    }
+                    await Task.WhenAny(connectTask, Task.Delay(50, bootCts.Token)).ConfigureAwait(false);
+                }
+
+                await connectTask.ConfigureAwait(false);
+                using var reader = new StreamReader(bootPipe, new UTF8Encoding(false), false, 1024, leaveOpen: true);
+                var response = await reader.ReadLineAsync(bootCts.Token).ConfigureAwait(false);
+                if (string.Equals(response, "OK", StringComparison.Ordinal))
+                    return 0;
+                if (string.Equals(response, "DUP", StringComparison.Ordinal))
+                {
+                    Console.Out.WriteLine("already running");
+                    return 1;
+                }
+                if (!string.IsNullOrEmpty(response) && response.StartsWith("ERR:", StringComparison.Ordinal))
+                {
+                    Console.Error.WriteLine(response[4..]);
+                    return 1;
+                }
+                Console.Error.WriteLine("Unable to start Relayer.");
+                return 1;
+            }
+            catch
+            {
+                Console.Error.WriteLine("Unable to start Relayer.");
+                return 1;
+            }
+            finally
+            {
+                daemonProcess?.Dispose();
+            }
+        }
+
+        private static async Task<int> RunDaemonAsync(string bootPipeName)
+        {
+            using var instanceMutex = new Mutex(initiallyOwned: false, ControlIpc.InstanceMutexName);
+            var ownsMutex = false;
+            try
+            {
+                try
+                {
+                    ownsMutex = instanceMutex.WaitOne(0);
+                }
+                catch (AbandonedMutexException)
+                {
+                    ownsMutex = true;
+                }
+
+                if (!ownsMutex)
+                {
+                    SendBootStatus(bootPipeName, "DUP");
+                    return 1;
+                }
+
+                Configuration.AppSettings settings;
+                try
+                {
+                    settings = Configuration.AppSettings.LoadOrCreate(() => true).Settings;
+                }
+                catch (Exception ex)
+                {
+                    SendBootStatus(bootPipeName, $"ERR:Configuration: {ex.Message}");
+                    return 1;
+                }
+
+                if (!Configuration.AppSettings.TryEnsureStorageAccessible(settings.StoragePath, out var storageError))
+                {
+                    SendBootStatus(bootPipeName, $"ERR:Storage directory is not writable: {storageError}");
+                    return 1;
+                }
+
+                try
+                {
+                    AutoStartManager.SyncPathOnStartup();
+                }
+                catch
+                {
+                }
+
+                var webHost = new Web.RelayerWebHost();
+                try
+                {
+                    await webHost.StartAsync(settings).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    SendBootStatus(bootPipeName, $"ERR:Web service: {ex.Message}");
+                    return 1;
+                }
+
+                var shutdownTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var stateLock = new object();
+                var isExiting = false;
+                var isRestarting = false;
+
+                using var controlServer = new ControlIpc.Server(async command =>
+                {
+                    if (string.Equals(command, "EXIT", StringComparison.Ordinal))
+                    {
+                        lock (stateLock)
+                        {
+                            if (isExiting || isRestarting) return false;
+                            isExiting = true;
+                        }
+                        shutdownTcs.TrySetResult();
+                        return true;
+                    }
+
+                    if (string.Equals(command, "RESTART", StringComparison.Ordinal))
+                    {
+                        lock (stateLock)
+                        {
+                            if (isExiting || isRestarting) return false;
+                            isRestarting = true;
+                        }
+
+                        var executable = AutoStartManager.GetCurrentExecutablePath();
+                        if (string.IsNullOrWhiteSpace(executable)
+                            || !await RelaunchCoordinator.TryStartRelaunchHelperAsync(executable).ConfigureAwait(false))
+                        {
+                            lock (stateLock) { isRestarting = false; }
+                            return false;
+                        }
+
+                        lock (stateLock) { isExiting = true; }
+                        shutdownTcs.TrySetResult();
+                        return true;
+                    }
+
+                    return false;
+                });
+
+                SendBootStatus(bootPipeName, "OK");
+                await shutdownTcs.Task.ConfigureAwait(false);
+                await webHost.StopAsync().ConfigureAwait(false);
+                return 0;
+            }
+            finally
+            {
+                if (ownsMutex) instanceMutex.ReleaseMutex();
+            }
+        }
+
+        private static void SendBootStatus(string bootPipeName, string status)
+        {
+            try
+            {
+                using var client = new NamedPipeClientStream(".", bootPipeName, PipeDirection.Out, PipeOptions.CurrentUserOnly);
+                client.Connect(5000);
+                using var writer = new StreamWriter(client, new UTF8Encoding(false), 1024, leaveOpen: true) { AutoFlush = true };
+                writer.WriteLine(status);
+                writer.Flush();
+            }
+            catch
+            {
+            }
+        }
+    }
+#endif
 }

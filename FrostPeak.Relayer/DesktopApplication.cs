@@ -1,5 +1,6 @@
 using FrostPeak.Relayer.Configuration;
 using FrostPeak.Relayer.Localization;
+using FrostPeak.Relayer.Runtime;
 using FrostPeak.Relayer.Web;
 using Microsoft.Win32;
 using System.Globalization;
@@ -10,16 +11,15 @@ namespace FrostPeak.Relayer.Desktop
 {
     internal sealed class RelayerApplicationContext : ApplicationContext
     {
-        private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        private const string RunValueName = "FrostPeakRelayer";
         private const string AppPreferencesKeyPath = @"Software\FrostPeak\Relayer";
         private const string DesktopLanguageValueName = "DesktopLanguage";
         private const string HelpUrl = "https://support.frostpeak.studio/relayer/";
 
-        private readonly Icon _applicationIcon = AppIconAssets.CreateDefaultIcon();
-        private readonly Icon _errorIcon = AppIconAssets.CreateErrorIcon();
+        private readonly Icon _applicationIcon = DesktopIconAssets.CreateDefaultIcon();
+        private readonly Icon _errorIcon = DesktopIconAssets.CreateErrorIcon();
         private readonly NotifyIcon _trayIcon;
         private readonly RelayerWebHost _webHost = new();
+        private readonly ControlIpc.Server _controlServer;
         private readonly AppSettings _activeSettings;
         private AppSettings _draftSettings;
         private readonly string _loadedConfigFingerprint;
@@ -35,16 +35,18 @@ namespace FrostPeak.Relayer.Desktop
         private readonly ToolStripMenuItem _aboutItem;
         private readonly ToolStripMenuItem _restartItem;
         private readonly ToolStripMenuItem _exitItem;
+        private SettingsForm? _settingsWindow;
+        private Form? _aboutWindow;
         private string? _lastError;
         private bool _restartPending;
+        private bool _isRestarting;
         private bool _isExiting;
 
         public RelayerApplicationContext()
         {
             _desktopLanguage = ResolveDesktopLanguage(ReadSavedDesktopLanguage());
             DesktopText.CurrentLanguage = _desktopLanguage;
-            var selfAutoStartEnabled = IsAutoStartEnabled();
-            var loadedConfig = AppSettings.LoadOrCreate(selfAutoStartEnabled,
+            var loadedConfig = AppSettings.LoadOrCreate(
                 () => DesktopDialogs.Confirm(DesktopText.Get("configErrorBody", _desktopLanguage),
                     DesktopText.Get("configErrorTitle", _desktopLanguage), _desktopLanguage,
                     DesktopText.Get("repairYes", _desktopLanguage), DesktopText.Get("repairNo", _desktopLanguage),
@@ -80,14 +82,6 @@ namespace FrostPeak.Relayer.Desktop
                 ContextMenuStrip = menu,
                 Visible = true
             };
-            try
-            {
-                ApplyAutoStart(_activeSettings.StartWithWindows);
-            }
-            catch (Exception ex)
-            {
-                SetError($"Auto-start: {ex.Message}");
-            }
 
             _ = _dispatcher.Handle;
             _configChangeTimer.Tick += (_, _) =>
@@ -107,6 +101,8 @@ namespace FrostPeak.Relayer.Desktop
             UpdatePendingState();
 
             CheckStorageWritable();
+            SyncAutoStartPathOnStartup();
+            _controlServer = new ControlIpc.Server(HandleControlCommandAsync);
             _ = StartServiceAsync();
         }
 
@@ -134,44 +130,143 @@ namespace FrostPeak.Relayer.Desktop
 
         private async Task RestartServiceAsync()
         {
+            if (_isExiting || _isRestarting) return;
             if (!DesktopDialogs.Confirm(DesktopText.Get("confirmServiceInterruption", _desktopLanguage),
                     DesktopText.Get("restart", _desktopLanguage), _desktopLanguage))
                 return;
+            if (_isExiting || _isRestarting) return;
 
+            _isRestarting = true;
             try
             {
-                await _webHost.StopAsync();
-                var executable = Environment.ProcessPath ?? Application.ExecutablePath;
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(executable) { UseShellExecute = true });
-                _isExiting = true;
-                _configWatcher.Dispose();
-                _configChangeTimer.Dispose();
-                _dispatcher.Dispose();
-                _trayIcon.Visible = false;
-                _trayIcon.Dispose();
-                ExitThread();
+                var executable = AutoStartManager.GetCurrentExecutablePath()
+                    ?? Environment.ProcessPath ?? Application.ExecutablePath;
+                if (!await RelaunchCoordinator.TryStartRelaunchHelperAsync(executable))
+                {
+                    DesktopDialogs.Notice(DesktopText.Get("restartFailed", _desktopLanguage),
+                        DesktopText.Get("title", _desktopLanguage), _desktopLanguage, MessageBoxIcon.Error);
+                    return;
+                }
+
+                await ShutdownAndExitAsync();
             }
-            catch (Exception ex)
+            finally
             {
-                SetError($"Web service restart: {ex.Message}");
-                await StartServiceAsync();
+                _isRestarting = false;
             }
+        }
+
+        private Task<bool> HandleControlCommandAsync(string command)
+        {
+            if (_dispatcher.IsDisposed || !_dispatcher.IsHandleCreated)
+                return Task.FromResult(false);
+
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                _dispatcher.BeginInvoke(new Action(async () =>
+                {
+                    try
+                    {
+                        if (string.Equals(command, "EXIT", StringComparison.Ordinal))
+                        {
+                            if (_isExiting || _isRestarting)
+                            {
+                                tcs.TrySetResult(false);
+                                return;
+                            }
+                            tcs.TrySetResult(true);
+                            await ShutdownAndExitAsync();
+                            return;
+                        }
+
+                        if (string.Equals(command, "RESTART", StringComparison.Ordinal))
+                        {
+                            if (_isExiting || _isRestarting)
+                            {
+                                tcs.TrySetResult(false);
+                                return;
+                            }
+                            _isRestarting = true;
+                            try
+                            {
+                                var executable = AutoStartManager.GetCurrentExecutablePath()
+                                    ?? Environment.ProcessPath ?? Application.ExecutablePath;
+                                if (!await RelaunchCoordinator.TryStartRelaunchHelperAsync(executable))
+                                {
+                                    _isRestarting = false;
+                                    tcs.TrySetResult(false);
+                                    return;
+                                }
+                                tcs.TrySetResult(true);
+                                await ShutdownAndExitAsync();
+                                return;
+                            }
+                            catch
+                            {
+                                _isRestarting = false;
+                                tcs.TrySetResult(false);
+                                return;
+                            }
+                        }
+
+                        tcs.TrySetResult(false);
+                    }
+                    catch
+                    {
+                        tcs.TrySetResult(false);
+                    }
+                }));
+            }
+            catch
+            {
+                tcs.TrySetResult(false);
+            }
+            return tcs.Task;
         }
 
         private void ShowSettings()
         {
-            using var form = new SettingsForm(_draftSettings, SaveSettings);
-            form.ShowDialog();
+            if (_settingsWindow is { IsDisposed: false } existing)
+            {
+                FocusWindow(existing);
+                return;
+            }
+
+            var form = new SettingsForm(_draftSettings, IsAutoStartEnabled(), SaveSettings);
+            _settingsWindow = form;
+            form.FormClosed += (_, _) =>
+            {
+                if (ReferenceEquals(_settingsWindow, form))
+                    _settingsWindow = null;
+            };
+            form.Show();
+            FocusWindow(form);
         }
 
-        private bool SaveSettings(AppSettings updated)
+        private static void FocusWindow(Form form)
+        {
+            if (form.IsDisposed) return;
+            if (form.WindowState == FormWindowState.Minimized)
+                form.WindowState = FormWindowState.Normal;
+            if (!form.Visible)
+                form.Show();
+            form.BringToFront();
+            form.Activate();
+        }
+
+        private bool SaveSettings(AppSettings updated, bool autoStartChanged, bool startWithWindows, bool configChanged)
         {
             try
             {
-                updated.Save();
-                ApplyAutoStart(updated.StartWithWindows);
-                _draftSettings = CopySettings(updated);
-                UpdatePendingState();
+                if (configChanged)
+                {
+                    updated.Save();
+                    _draftSettings = CopySettings(updated);
+                    UpdatePendingState();
+                }
+                if (autoStartChanged)
+                    AutoStartManager.Apply(startWithWindows);
                 return true;
             }
             catch (Exception ex)
@@ -265,7 +360,6 @@ namespace FrostPeak.Relayer.Desktop
 
         private static AppSettings CopySettings(AppSettings source) => new()
         {
-            StartWithWindows = source.StartWithWindows,
             WebDisplayName = source.WebDisplayName,
             CustomDownloadAddress = source.CustomDownloadAddress,
             ClientIconData = source.ClientIconData,
@@ -299,25 +393,29 @@ namespace FrostPeak.Relayer.Desktop
             return result;
         }
 
-        private static void ApplyAutoStart(bool enabled)
+        private void SyncAutoStartPathOnStartup()
         {
-            using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: true)
-                ?? Registry.CurrentUser.CreateSubKey(RunKeyPath, writable: true);
-            if (enabled)
+            try
             {
-                var executable = Environment.ProcessPath ?? Application.ExecutablePath;
-                key.SetValue(RunValueName, $"\"{executable}\"");
+                AutoStartManager.SyncPathOnStartup();
             }
-            else
+            catch (Exception ex)
             {
-                key.DeleteValue(RunValueName, throwOnMissingValue: false);
+                SetError($"Settings: {ex.Message}");
             }
         }
 
-        private static bool IsAutoStartEnabled()
+        private bool IsAutoStartEnabled()
         {
-            using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
-            return !string.IsNullOrWhiteSpace(key?.GetValue(RunValueName) as string);
+            try
+            {
+                return AutoStartManager.IsEnabled();
+            }
+            catch (Exception ex)
+            {
+                SetError($"Settings: {ex.Message}");
+                return false;
+            }
         }
 
         private void RefreshMenuText()
@@ -347,10 +445,17 @@ namespace FrostPeak.Relayer.Desktop
             }
         }
 
-        private static void ShowAbout()
+        private void ShowAbout()
         {
-            using var logo = AppIconAssets.CreateAboutLogo();
-            using var form = new Form
+            if (_aboutWindow is { IsDisposed: false } existing)
+            {
+                FocusWindow(existing);
+                return;
+            }
+
+            var logo = DesktopIconAssets.CreateAboutLogo();
+            var aboutIcon = DesktopIconAssets.CreateDefaultIcon();
+            var form = new Form
             {
                 Text = DesktopText.Get("aboutTitle"),
                 FormBorderStyle = FormBorderStyle.FixedDialog,
@@ -358,7 +463,7 @@ namespace FrostPeak.Relayer.Desktop
                 MinimizeBox = false,
                 MaximizeBox = false,
                 ClientSize = new Size(560, 340),
-                Icon = AppIconAssets.CreateDefaultIcon()
+                Icon = aboutIcon
             };
             var logoBox = new PictureBox
             {
@@ -366,32 +471,34 @@ namespace FrostPeak.Relayer.Desktop
                 SizeMode = PictureBoxSizeMode.Zoom,
                 Size = new Size(128, 128)
             };
+            var productFont = new Font(form.Font.FontFamily, 16, FontStyle.Bold);
+            var copyrightFont = new Font(form.Font.FontFamily, 12, FontStyle.Regular);
+            var detailsFont = new Font(form.Font.FontFamily, 10, FontStyle.Regular);
             var productLabel = new Label
             {
-                Text = "FrostPeak Relayer",
-                Font = new Font(form.Font.FontFamily, 16, FontStyle.Bold),
+                Text = AppMetadata.ProductName,
+                Font = productFont,
                 AutoSize = true,
                 TextAlign = ContentAlignment.MiddleLeft
             };
             var copyrightLabel = new Label
             {
-                Text = "© FrostPeak Studio",
-                Font = new Font(form.Font.FontFamily, 12, FontStyle.Regular),
+                Text = AppMetadata.Copyright,
+                Font = copyrightFont,
                 AutoSize = true,
                 TextAlign = ContentAlignment.MiddleLeft
             };
             var runtimeLabel = new Label
             {
-                Text = ".NET 10 · ASP.NET Core 10 · Microsoft.Data.Sqlite 10",
-                Font = new Font(form.Font.FontFamily, 10, FontStyle.Regular),
+                Text = AppMetadata.RuntimeSummary,
+                Font = detailsFont,
                 AutoSize = true,
                 TextAlign = ContentAlignment.MiddleLeft
             };
-            var architecture = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64 ? "arm64" : "x64";
             var releaseLabel = new Label
             {
-                Text = $"{architecture} v26.1201 | GPL-3.0",
-                Font = new Font(form.Font.FontFamily, 10, FontStyle.Regular),
+                Text = AppMetadata.ReleaseSummary,
+                Font = detailsFont,
                 AutoSize = true,
                 TextAlign = ContentAlignment.MiddleLeft
             };
@@ -420,7 +527,22 @@ namespace FrostPeak.Relayer.Desktop
             form.Controls.Add(runtimeLabel);
             form.Controls.Add(releaseLabel);
             form.Controls.Add(copyrightLabel);
-            form.ShowDialog();
+            _aboutWindow = form;
+            form.FormClosed += (_, _) =>
+            {
+                if (ReferenceEquals(_aboutWindow, form))
+                    _aboutWindow = null;
+            };
+            form.Disposed += (_, _) =>
+            {
+                logo.Dispose();
+                aboutIcon.Dispose();
+                productFont.Dispose();
+                copyrightFont.Dispose();
+                detailsFont.Dispose();
+            };
+            form.Show();
+            FocusWindow(form);
         }
 
         private void SetError(string details)
@@ -443,13 +565,21 @@ namespace FrostPeak.Relayer.Desktop
 
         private async Task ExitAsync()
         {
-            if (_isExiting) return;
+            if (_isExiting || _isRestarting) return;
             if (!DesktopDialogs.Confirm(DesktopText.Get("confirmServiceInterruption", _desktopLanguage),
                     DesktopText.Get("exit", _desktopLanguage), _desktopLanguage))
                 return;
+            if (_isExiting || _isRestarting) return;
 
+            await ShutdownAndExitAsync();
+        }
+
+        private async Task ShutdownAndExitAsync()
+        {
+            if (_isExiting) return;
             _isExiting = true;
             await _webHost.StopAsync();
+            _controlServer.Dispose();
             _configWatcher.Dispose();
             _configChangeTimer.Dispose();
             _dispatcher.Dispose();
@@ -460,6 +590,7 @@ namespace FrostPeak.Relayer.Desktop
 
         protected override void ExitThreadCore()
         {
+            _controlServer.Dispose();
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
             _applicationIcon.Dispose();
@@ -577,7 +708,8 @@ namespace FrostPeak.Relayer.Desktop
     internal sealed class SettingsForm : Form
     {
         private readonly AppSettings _settings;
-        private readonly Func<AppSettings, bool> _save;
+        private readonly Func<AppSettings, bool, bool, bool, bool> _save;
+        private readonly bool _originalAutoStart;
         private readonly CheckBox _autoStart;
         private readonly TextBox _storagePath;
         private readonly TextBox _webDisplayName;
@@ -593,7 +725,6 @@ namespace FrostPeak.Relayer.Desktop
         private readonly CheckBox _allowVisitorCustomDownloadCount;
         private readonly ComboBox _ipRestrictionMode;
         private readonly TextBox _ipRestrictionEntries;
-        private readonly Label _ipRestrictionHint;
         private readonly CheckBox _enableCustomCss;
         private readonly TextBox _customCss;
         private readonly CheckBox _enableCustomScript;
@@ -616,11 +747,11 @@ namespace FrostPeak.Relayer.Desktop
         private string? _storageCheckTaskPath;
         private bool _allowClose;
 
-        public SettingsForm(AppSettings settings, Func<AppSettings, bool> save)
+        public SettingsForm(AppSettings settings, bool startWithWindows, Func<AppSettings, bool, bool, bool, bool> save)
         {
+            _originalAutoStart = startWithWindows;
             _originalSettings = new AppSettings
             {
-                StartWithWindows = settings.StartWithWindows,
                 WebDisplayName = settings.WebDisplayName,
                 CustomDownloadAddress = settings.CustomDownloadAddress,
                 ClientIconData = settings.ClientIconData,
@@ -648,7 +779,6 @@ namespace FrostPeak.Relayer.Desktop
             };
             _settings = new AppSettings
             {
-                StartWithWindows = _originalSettings.StartWithWindows,
                 WebDisplayName = _originalSettings.WebDisplayName,
                 CustomDownloadAddress = _originalSettings.CustomDownloadAddress,
                 ClientIconData = _originalSettings.ClientIconData,
@@ -680,7 +810,8 @@ namespace FrostPeak.Relayer.Desktop
             StartPosition = FormStartPosition.CenterScreen;
             MinimizeBox = false;
             MaximizeBox = false;
-            Icon = AppIconAssets.CreateDefaultIcon();
+            var settingsIcon = DesktopIconAssets.CreateDefaultIcon();
+            Icon = settingsIcon;
 
             const int sideMargin = 18;
             const int labelInputGap = 20;
@@ -707,7 +838,7 @@ namespace FrostPeak.Relayer.Desktop
             _autoStart = new CheckBox
             {
                 Text = DesktopText.Get("autoStart"), AutoSize = true,
-                Checked = _settings.StartWithWindows, Location = new Point(18, 23)
+                Checked = startWithWindows, Location = new Point(18, 23)
             };
             Controls.Add(_autoStart);
 
@@ -743,6 +874,7 @@ namespace FrostPeak.Relayer.Desktop
             Controls.Add(_restoreDefaultClientIconButton);
             UpdateClientIconButtons();
 
+            var helpFont = new Font(Font, FontStyle.Bold | FontStyle.Underline);
             var customDownloadAddressLabel = new Label
             {
                 Text = DesktopText.Get("customDownloadAddress"), AutoSize = true, Location = new Point(18, 143)
@@ -750,7 +882,7 @@ namespace FrostPeak.Relayer.Desktop
             Controls.Add(customDownloadAddressLabel);
             var customDownloadAddressHelp = new Label
             {
-                Text = "?", AutoSize = true, Font = new Font(Font, FontStyle.Bold | FontStyle.Underline),
+                Text = "?", AutoSize = true, Font = helpFont,
                 Cursor = Cursors.Help, ForeColor = SystemColors.HotTrack,
                 Location = new Point(18 + TextRenderer.MeasureText(customDownloadAddressLabel.Text, Font).Width + 4, 143)
             };
@@ -823,7 +955,7 @@ namespace FrostPeak.Relayer.Desktop
             Controls.Add(_useDeduplication);
             var deduplicationHelp = new Label
             {
-                Text = "?", AutoSize = true, Font = new Font(Font, FontStyle.Bold | FontStyle.Underline),
+                Text = "?", AutoSize = true, Font = helpFont,
                 Cursor = Cursors.Help, ForeColor = SystemColors.HotTrack,
                 Location = new Point(_useDeduplication.Right + 8, _useDeduplication.Top + 1)
             };
@@ -910,7 +1042,7 @@ namespace FrostPeak.Relayer.Desktop
                 PlaceholderText = DesktopText.Get("maxConcurrentUploadsHint"), MaxLength = 32767,
                 Location = new Point(longInputX, 640), Size = new Size(longInputWidth, longInputHeight)
             };
-            AttachDigitsOnly(_maxConcurrentUploads, AppSettings.MaxConcurrentUploadsLimit);
+            AttachDigitsOnly(_maxConcurrentUploads, AppSettings.MaxConcurrentUploadsLimit, minimum: 1);
             Controls.Add(_maxConcurrentUploads);
 
             Controls.Add(new Label { Text = DesktopText.Get("maxDownloadSpeed"), AutoSize = true, Location = new Point(18, 685) });
@@ -944,30 +1076,19 @@ namespace FrostPeak.Relayer.Desktop
                 DesktopText.Get("ipRestrictionWhitelist"),
                 DesktopText.Get("ipRestrictionBlacklist")
             ]);
-            _ipRestrictionMode.SelectedIndex = Array.IndexOf(IpRestrictionRules.Modes,
-                _settings.IpRestrictionMode.ToLowerInvariant());
+            _ipRestrictionMode.SelectedIndex = Math.Max(0, Array.IndexOf(IpRestrictionRules.Modes,
+                _settings.IpRestrictionMode.ToLowerInvariant()));
             _ipRestrictionMode.SelectedIndexChanged += (_, _) => UpdateIpRestrictionEnabled();
             Controls.Add(_ipRestrictionMode);
-            _ipRestrictionEntries = new TextBox
+            _ipRestrictionEntries = new PlaceholderMultilineTextBox
             {
                 Text = _settings.IpRestrictionEntries,
+                HintText = DesktopText.Get("ipRestrictionHint"),
                 Multiline = true, AcceptsReturn = true, WordWrap = false,
                 ScrollBars = ScrollBars.Vertical, MaxLength = 8192,
                 Location = new Point(rowMargin, 795), Size = new Size(ClientSize.Width - rowMargin * 2, ipEntriesHeight)
             };
             Controls.Add(_ipRestrictionEntries);
-            _ipRestrictionHint = new Label
-            {
-                Text = DesktopText.Get("ipRestrictionHint"), AutoSize = false,
-                ForeColor = SystemColors.GrayText, BackColor = Color.Transparent,
-                TextAlign = ContentAlignment.TopLeft, TabStop = false,
-                Location = new Point(rowMargin + 6, 801),
-                Size = new Size(ClientSize.Width - rowMargin * 2 - 16, ipEntriesHeight - 12),
-                Visible = _ipRestrictionEntries.TextLength == 0
-            };
-            _ipRestrictionHint.Click += (_, _) => _ipRestrictionEntries.Focus();
-            _ipRestrictionEntries.TextChanged += (_, _) => UpdateIpRestrictionEnabled();
-            Controls.Add(_ipRestrictionHint);
             UpdateIpRestrictionEnabled();
 
             _enableCustomCss = new CheckBox
@@ -1025,7 +1146,13 @@ namespace FrostPeak.Relayer.Desktop
                     && control != _saveButton && control != closeButton)
                     control.Top += 40;
 
-            FormClosed += (_, _) => { _deduplicationToolTip.Dispose(); _clientIconToolTip.Dispose(); };
+            Disposed += (_, _) =>
+            {
+                _deduplicationToolTip.Dispose();
+                _clientIconToolTip.Dispose();
+                settingsIcon.Dispose();
+                helpFont.Dispose();
+            };
             _ = CheckStoragePathSilentlyAsync();
             AcceptButton = _saveButton;
             CancelButton = closeButton;
@@ -1045,9 +1172,7 @@ namespace FrostPeak.Relayer.Desktop
 
         private void UpdateIpRestrictionEnabled()
         {
-            var isDisabled = _ipRestrictionMode.SelectedIndex == 0;
-            _ipRestrictionEntries.Enabled = !isDisabled;
-            _ipRestrictionHint.Visible = isDisabled && _ipRestrictionEntries.TextLength == 0;
+            _ipRestrictionEntries.Enabled = _ipRestrictionMode.SelectedIndex != 0;
         }
 
         private void ConfigureResponsiveLayout(Button closeButton)
@@ -1130,8 +1255,6 @@ namespace FrostPeak.Relayer.Desktop
                 contentPanel.HorizontalScroll.Maximum = 0;
             }
 
-            _ipRestrictionHint.BringToFront();
-
             Controls.Add(contentPanel);
             ClientSize = new Size(ClientSize.Width, clientHeight);
             _saveButton.Bounds = GetButtonRowBounds(0, 2, ClientSize.Width, 18, 12, 38, footerY);
@@ -1144,12 +1267,13 @@ namespace FrostPeak.Relayer.Desktop
             value.Replace("\r", string.Empty, StringComparison.Ordinal).Split('\n')
                 .Select(line => line.Trim()).Where(line => line.Length > 0));
 
-        private bool HasUnsavedChanges()
+        private bool HasUnsavedChanges() => _autoStart.Checked != _originalAutoStart || HasConfigChanges();
+
+        private bool HasConfigChanges()
         {
             var listenIp = _listenIp.Text.Trim();
             var storagePath = string.IsNullOrWhiteSpace(_storagePath.Text) ? "/" : _storagePath.Text.Trim();
-            return _autoStart.Checked != _originalSettings.StartWithWindows
-                || !string.Equals(_webDisplayName.Text, _originalSettings.WebDisplayName, StringComparison.Ordinal)
+            return !string.Equals(_webDisplayName.Text, _originalSettings.WebDisplayName, StringComparison.Ordinal)
                 || !string.Equals(_customDownloadAddress.Text, _originalSettings.CustomDownloadAddress, StringComparison.Ordinal)
                 || !string.Equals(_settings.ClientIconData, _originalSettings.ClientIconData, StringComparison.Ordinal)
                 || !string.Equals(_settings.ClientIconMimeType, _originalSettings.ClientIconMimeType, StringComparison.Ordinal)
@@ -1161,7 +1285,7 @@ namespace FrostPeak.Relayer.Desktop
                 || GetOptionalSettingValue(_maxLifetimeHours, 1, 87600) != _originalSettings.MaxLifetimeHours
                 || GetOptionalSettingValue(_maxUploadSpeedMbps, 0, int.MaxValue) != _originalSettings.MaxUploadSpeedMbps
                 || _enableChunkedUpload.Checked != _originalSettings.EnableChunkedUpload
-                || GetOptionalBoundedSettingValue(_maxConcurrentUploads, 0, AppSettings.MaxConcurrentUploadsLimit) != _originalSettings.MaxConcurrentUploads
+                || GetOptionalBoundedSettingValue(_maxConcurrentUploads, 1, AppSettings.MaxConcurrentUploadsLimit) != _originalSettings.MaxConcurrentUploads
                 || GetOptionalSettingValue(_maxDownloadSpeedMbps, 0, int.MaxValue) != _originalSettings.MaxDownloadSpeedMbps
                 || GetOptionalSettingValue(_maxConcurrentDownloads, 0, int.MaxValue) != _originalSettings.MaxConcurrentDownloads
                 || _allowVisitorCustomLifetime.Checked != _originalSettings.AllowVisitorCustomLifetime
@@ -1478,7 +1602,6 @@ namespace FrostPeak.Relayer.Desktop
                 return;
             }
 
-            _settings.StartWithWindows = _autoStart.Checked;
             _settings.WebDisplayName = _webDisplayName.Text;
             _settings.CustomDownloadAddress = _customDownloadAddress.Text;
             _settings.StoragePath = string.IsNullOrWhiteSpace(_storagePath.Text) ? "/" : _storagePath.Text.Trim();
@@ -1490,7 +1613,7 @@ namespace FrostPeak.Relayer.Desktop
             _settings.MaxUploadSpeedMbps = GetOptionalSettingValue(_maxUploadSpeedMbps, 0, int.MaxValue);
             _settings.EnableChunkedUpload = _enableChunkedUpload.Checked;
             _settings.MaxConcurrentUploads = GetOptionalBoundedSettingValue(
-                _maxConcurrentUploads, 0, AppSettings.MaxConcurrentUploadsLimit);
+                _maxConcurrentUploads, 1, AppSettings.MaxConcurrentUploadsLimit);
             _settings.MaxDownloadSpeedMbps = GetOptionalSettingValue(_maxDownloadSpeedMbps, 0, int.MaxValue);
             _settings.MaxConcurrentDownloads = GetOptionalSettingValue(_maxConcurrentDownloads, 0, int.MaxValue);
             _settings.AllowVisitorCustomLifetime = _allowVisitorCustomLifetime.Checked;
@@ -1503,38 +1626,43 @@ namespace FrostPeak.Relayer.Desktop
             _settings.EnableCustomScript = _enableCustomScript.Checked;
             _settings.CustomScript = _customScript.Text;
 
-            _saveButton.Enabled = false;
-            var targetPath = _settings.StoragePath;
-            (bool Passed, string Error) storageCheck;
-            if (string.Equals(_lastCheckedPath, targetPath, StringComparison.OrdinalIgnoreCase)
-                && _lastStorageCheckPassed.HasValue)
+            var configChanged = HasConfigChanges();
+            var autoStartChanged = _autoStart.Checked != _originalAutoStart;
+            if (configChanged)
             {
-                storageCheck = (_lastStorageCheckPassed.Value, _lastStorageCheckError ?? string.Empty);
-            }
-            else if (string.Equals(_storageCheckTaskPath, targetPath, StringComparison.OrdinalIgnoreCase)
-                && _storageCheckTask is not null)
-            {
-                storageCheck = await _storageCheckTask;
-            }
-            else
-            {
-                storageCheck = await CheckStoragePathSilentlyAsync();
-            }
-            _saveButton.Enabled = true;
+                _saveButton.Enabled = false;
+                var targetPath = _settings.StoragePath;
+                (bool Passed, string Error) storageCheck;
+                if (string.Equals(_lastCheckedPath, targetPath, StringComparison.OrdinalIgnoreCase)
+                    && _lastStorageCheckPassed.HasValue)
+                {
+                    storageCheck = (_lastStorageCheckPassed.Value, _lastStorageCheckError ?? string.Empty);
+                }
+                else if (string.Equals(_storageCheckTaskPath, targetPath, StringComparison.OrdinalIgnoreCase)
+                    && _storageCheckTask is not null)
+                {
+                    storageCheck = await _storageCheckTask;
+                }
+                else
+                {
+                    storageCheck = await CheckStoragePathSilentlyAsync();
+                }
+                _saveButton.Enabled = true;
 
-            DesktopDialogs.Notice(DesktopText.Get("restartPrompt"), DesktopText.Get("settings"),
-                DesktopText.CurrentLanguage, MessageBoxIcon.Information);
+                DesktopDialogs.Notice(DesktopText.Get("restartPrompt"), DesktopText.Get("settings"),
+                    DesktopText.CurrentLanguage, MessageBoxIcon.Information);
 
-            if (!storageCheck.Passed && ShowDirectoryWarning() != DialogResult.OK)
-            {
-                _lastCheckedPath = null;
-                _lastStorageCheckPassed = null;
-                _lastStorageCheckError = null;
-                SetStoragePathAndCheck(_settings.StoragePath);
-                return;
+                if (!storageCheck.Passed && ShowDirectoryWarning() != DialogResult.OK)
+                {
+                    _lastCheckedPath = null;
+                    _lastStorageCheckPassed = null;
+                    _lastStorageCheckError = null;
+                    SetStoragePathAndCheck(_settings.StoragePath);
+                    return;
+                }
             }
 
-            if (_save(_settings))
+            if (_save(_settings, autoStartChanged, _autoStart.Checked, configChanged))
             {
                 _allowClose = true;
                 DialogResult = DialogResult.OK;
@@ -1577,6 +1705,89 @@ namespace FrostPeak.Relayer.Desktop
             warning.CancelButton = checkAgain;
             warning.ActiveControl = checkAgain;
             return warning.ShowDialog(this);
+        }
+    }
+
+    internal sealed class PlaceholderMultilineTextBox : TextBox
+    {
+        private const int WmPaint = 0x000F;
+        private bool _wasEmpty = true;
+
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+        public string HintText { get; set; } = string.Empty;
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            _wasEmpty = TextLength == 0;
+        }
+
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            var isEmpty = TextLength == 0;
+            if (isEmpty != _wasEmpty)
+            {
+                _wasEmpty = isEmpty;
+                Invalidate();
+            }
+        }
+
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            base.OnEnabledChanged(e);
+            if (TextLength == 0) Invalidate();
+        }
+
+        protected override void OnSizeChanged(EventArgs e)
+        {
+            base.OnSizeChanged(e);
+            if (TextLength == 0) Invalidate();
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            if (m.Msg != WmPaint || TextLength != 0 || string.IsNullOrEmpty(HintText) || !IsHandleCreated) return;
+
+            var bounds = ClientRectangle;
+            bounds.Inflate(-4, -3);
+            if (bounds.Width <= 0 || bounds.Height <= 0) return;
+
+            using var graphics = Graphics.FromHwnd(Handle);
+            TextRenderer.DrawText(
+                graphics,
+                HintText,
+                Font,
+                bounds,
+                SystemColors.GrayText,
+                TextFormatFlags.Top | TextFormatFlags.Left | TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
+        }
+    }
+
+    internal static class DesktopIconAssets
+    {
+        private const string ErrorResourceName = "FrostPeak.Relayer.relayer-err.ico";
+        private const string AboutLogoResourceName = "FrostPeak.Relayer.studio-logo.png";
+        private static readonly byte[] ErrorIconBytes = AppIconAssets.LoadResourceBytes(ErrorResourceName);
+
+        public static Icon CreateDefaultIcon() => CreateIcon(AppIconAssets.GetDefaultIconBytes());
+
+        public static Icon CreateErrorIcon() => CreateIcon(ErrorIconBytes);
+
+        public static Image CreateAboutLogo()
+        {
+            var bytes = AppIconAssets.LoadResourceBytes(AboutLogoResourceName);
+            using var stream = new MemoryStream(bytes, writable: false);
+            using var image = Image.FromStream(stream, useEmbeddedColorManagement: false, validateImageData: true);
+            return new Bitmap(image);
+        }
+
+        private static Icon CreateIcon(byte[] iconBytes)
+        {
+            using var stream = new MemoryStream(iconBytes, writable: false);
+            using var icon = new Icon(stream);
+            return (Icon)icon.Clone();
         }
     }
 }
